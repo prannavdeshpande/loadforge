@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/loadforge/loadforge/internal/engine"
+	"github.com/loadforge/loadforge/internal/procstat"
 	"github.com/loadforge/loadforge/internal/stubserver"
 )
 
@@ -56,21 +57,24 @@ func (s *EngineStepper) run(ctx context.Context, rate float64, d time.Duration) 
 	if err != nil {
 		return measured{}, err
 	}
-	cpu0, err := processCPU()
+	r0, err := procstat.Now()
 	if err != nil {
 		return measured{}, err
 	}
-	start := time.Now()
-	res, err := eng.Run(ctx, start.Add(s.Lead))
+	res, err := eng.Run(ctx, r0.At.Add(s.Lead))
 	if err != nil {
 		return measured{}, err
 	}
-	wall := time.Since(start)
-	cpu1, err := processCPU()
+	r1, err := procstat.Now()
 	if err != nil {
 		return measured{}, err
 	}
-	cpu := 100 * float64(cpu1-cpu0) / (float64(wall) * float64(runtime.GOMAXPROCS(0)))
+	// The same quantity a worker reports per snapshot (design.md §5).
+	used, window := procstat.Delta(r0, r1)
+	cpu, ok := procstat.Percent(used, window, int64(runtime.GOMAXPROCS(0)))
+	if !ok {
+		return measured{}, errors.New("calibrate: CPU reading covers no time")
+	}
 	return measured{total: res.Total, cpuPercent: cpu}, nil
 }
 

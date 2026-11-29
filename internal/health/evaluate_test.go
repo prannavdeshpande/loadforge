@@ -165,13 +165,40 @@ func TestNoResultLeavesSnapshotSignalsUnmeasured(t *testing.T) {
 	in := healthy()
 	in.HasResult = false
 	r := eval(t, in)
-	for _, name := range []string{SignalLagP99, SignalAchievedRate, SignalDropped, SignalCompleteness} {
+	for _, name := range []string{SignalLagP99, SignalAchievedRate, SignalDropped, SignalCompleteness, SignalCPU} {
 		if !slices.Contains(r.Unmeasured, name) {
 			t.Errorf("%s measured without a result", name)
 		}
 	}
 	if r.Verdict != Degraded {
 		t.Errorf("verdict = %s, want DEGRADED", r.Verdict)
+	}
+}
+
+// A measured CPU p95 is judged against the run's own thresholds, and is
+// never listed as unmeasured.
+func TestCPUUsesPerRunThresholds(t *testing.T) {
+	th, err := ParseThresholds(json.RawMessage(`{"cpu_valid": 50, "cpu_degraded": 60}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		pct  float64
+		want Verdict
+	}{{30, Valid}, {50, Valid}, {55, Degraded}, {60, Degraded}, {61, Invalid}} {
+		in := healthy()
+		in.CPUP95Percent = f64(c.pct)
+		r, err := Evaluate(in, th)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := signal(t, r, SignalCPU)
+		if s.Verdict != c.want || s.Unmeasured || s.Value == nil || *s.Value != c.pct {
+			t.Errorf("cpu %v%%: %+v, want %s", c.pct, s, c.want)
+		}
+		if slices.Contains(r.Unmeasured, SignalCPU) {
+			t.Errorf("cpu %v%%: listed as unmeasured", c.pct)
+		}
 	}
 }
 

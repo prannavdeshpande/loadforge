@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/HdrHistogram/hdrhistogram-go"
 
 	"github.com/loadforge/loadforge/internal/engine"
+	"github.com/loadforge/loadforge/internal/procstat"
 	"github.com/loadforge/loadforge/internal/transport"
 )
 
@@ -29,6 +31,13 @@ type EmitterConfig struct {
 	Period         time.Duration // rotation period: one snapshot per period
 	Buffer         int           // snapshots waiting for the publisher
 	PublishTimeout time.Duration // per snapshot
+
+	// CPU reads the process's CPU time for each snapshot (design.md §4.3).
+	// Nil means procstat.Now. Tests inject a fake.
+	CPU procstat.Source
+	// GOMAXPROCS is reported with each CPU reading. 0 means
+	// runtime.GOMAXPROCS(0) when the emitter is created.
+	GOMAXPROCS int
 }
 
 // Emitter turns a run's intervals into snapshots with a contiguous seq and
@@ -59,7 +68,19 @@ type Emitter struct {
 	// clock step during the run cannot make them go backwards or overlap.
 	anchor     time.Time // t0, with its monotonic reading
 	anchorWall time.Time // t0's wall reading only
+
+	// CPU readings. Taken only on the rotation goroutine, then by Finish
+	// once that goroutine has exited, so they need no lock. They are never
+	// taken on the engine's dispatch path.
+	cpuSrc     procstat.Source
+	gomaxprocs int64
+	cpuPrev    procstat.Reading
+	cpuHave    bool // cpuPrev is a good reading
+	cpuErrLog  bool // a failed reading has been logged
 }
+
+// cpuSample is one snapshot's CPU use. window 0 means no reading.
+type cpuSample struct{ cpu, window int64 }
 
 type outMsg struct {
 	seq   uint64
@@ -78,6 +99,14 @@ func NewEmitter(ctx context.Context, runID, workerID string, pub Publisher, cfg 
 		senderDone: make(chan struct{}),
 		stopGrid:   make(chan struct{}),
 		gridDone:   make(chan struct{}),
+		cpuSrc:     cfg.CPU,
+		gomaxprocs: int64(cfg.GOMAXPROCS),
+	}
+	if e.cpuSrc == nil {
+		e.cpuSrc = procstat.Now
+	}
+	if e.gomaxprocs <= 0 {
+		e.gomaxprocs = int64(runtime.GOMAXPROCS(0))
 	}
 	go e.send(ctx)
 	return e
@@ -87,11 +116,22 @@ func NewEmitter(ctx context.Context, runID, workerID string, pub Publisher, cfg 
 // the run finished or Finish is called. A late rotation does not skip the
 // next grid point, so there is one snapshot per period and seq k ends at
 // about t0 + (k+1)·Period. Start is called at most once, before Finish.
+//
+// The CPU baseline is read at t0, not when Start is called, so the first
+// snapshot's CPU does not include the wait for the START barrier.
 func (e *Emitter) Start(r Rotator, t0 time.Time) {
 	e.gridStarted = true
 	e.anchor, e.anchorWall = t0, t0.Round(0)
 	go func() {
 		defer close(e.gridDone)
+		baseline := time.NewTimer(time.Until(t0))
+		select {
+		case <-baseline.C:
+		case <-e.stopGrid:
+			baseline.Stop()
+			return
+		}
+		e.readCPU()
 		for k := 1; ; k++ {
 			timer := time.NewTimer(time.Until(t0.Add(time.Duration(k) * e.cfg.Period)))
 			select {
@@ -104,7 +144,7 @@ func (e *Emitter) Start(r Rotator, t0 time.Time) {
 			if !ok {
 				return
 			}
-			e.emit(e.ctx, iv, "")
+			e.emit(e.ctx, iv, "", e.readCPU())
 		}
 	}()
 }
@@ -120,9 +160,9 @@ func (e *Emitter) Failed() int64 { return e.failed.Load() }
 func (e *Emitter) Finish(ctx context.Context, final engine.Interval, reason transport.StopReason) (uint64, error) {
 	close(e.stopGrid)
 	if e.gridStarted {
-		<-e.gridDone // no rotation can race the final snapshot's seq
+		<-e.gridDone // no rotation can race the final snapshot's seq or CPU reading
 	}
-	seq, delivered := e.emit(ctx, final, reason)
+	seq, delivered := e.emit(ctx, final, reason, e.readCPU())
 	if delivered == nil {
 		return seq, fmt.Errorf("worker: final snapshot %d was not queued", seq)
 	}
@@ -142,10 +182,34 @@ func (e *Emitter) Finish(ctx context.Context, final engine.Interval, reason tran
 	}
 }
 
+// readCPU takes a reading and returns the CPU used since the previous good
+// one. Without a previous good reading (the baseline, an unstarted run, or
+// after a failed reading) it returns no reading. A failure is logged once
+// per run and also reads as no reading: the aggregator then treats the
+// signal as unmeasured, never as idle.
+func (e *Emitter) readCPU() cpuSample {
+	r, err := e.cpuSrc()
+	if err != nil {
+		if !e.cpuErrLog {
+			e.cpuErrLog = true
+			log.Printf("worker: run %s: no CPU reading: %v", e.runID, err)
+		}
+		e.cpuHave = false
+		return cpuSample{}
+	}
+	prev, had := e.cpuPrev, e.cpuHave
+	e.cpuPrev, e.cpuHave = r, true
+	if !had {
+		return cpuSample{}
+	}
+	cpu, window := procstat.Delta(prev, r)
+	return cpuSample{cpu: int64(cpu), window: int64(window)}
+}
+
 // emit encodes iv as the next snapshot and queues it. A reason marks the
 // final snapshot, for which it returns a channel closed on delivery, or nil
 // if it could not be queued.
-func (e *Emitter) emit(ctx context.Context, iv engine.Interval, reason transport.StopReason) (uint64, chan struct{}) {
+func (e *Emitter) emit(ctx context.Context, iv engine.Interval, reason transport.StopReason, cpu cpuSample) (uint64, chan struct{}) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -167,6 +231,7 @@ func (e *Emitter) emit(ctx context.Context, iv engine.Interval, reason transport
 	}
 	snap := toSnapshot(e.runID, e.workerID, seq, iv, reason)
 	snap.IntervalNS = length
+	snap.CPUNS, snap.CPUWindowNS, snap.GOMAXPROCS = cpu.cpu, cpu.window, e.gomaxprocs
 	value, err := transport.EncodeSnapshot(snap)
 	if err != nil {
 		// Not expected: the engine's intervals satisfy the invariants.

@@ -48,6 +48,7 @@ The Jenkinsfile is always read from `main`, and its Checkout stage validates `BR
 - `internal/engine`: scheduler and request execution
 - `internal/stubserver`: HTTP target with configurable latency and injectable stalls, for coordinated-omission tests
 - `internal/health`: generator health signals that feed the verdict engine
+- `internal/procstat`: process CPU readings, shared by calibration and the worker's per-snapshot CPU
 - `internal/runstate`: run state machine, persisted in Postgres
 - `internal/safety`: dead-man's switch, rate caps, abort paths
 - `internal/transport`: NATS command protocol and Kafka snapshot codec

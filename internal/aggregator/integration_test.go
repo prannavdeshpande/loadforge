@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -278,9 +280,9 @@ func TestIntegrationPipeline(t *testing.T) {
 		t.Errorf("progress TTL = %v", ttl)
 	}
 
-	// The controller's step: evaluate and complete. Nothing reports CPU,
-	// clock offsets or the dispatch window yet, so the honest verdict is
-	// DEGRADED, never VALID.
+	// The controller's step: evaluate and complete. Worker CPU is measured
+	// (every snapshot reads 30%), but clock offsets and the dispatch window
+	// are not reported yet, so the honest verdict is DEGRADED, never VALID.
 	in, th, err := st.VerdictInputs(context.Background(), run)
 	if err != nil {
 		t.Fatal(err)
@@ -289,8 +291,12 @@ func TestIntegrationPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Verdict != health.Degraded || len(v.Invalid) != 0 || len(v.Unmeasured) != 3 {
-		t.Errorf("verdict = %s, invalid %v, unmeasured %v", v.Verdict, v.Invalid, v.Unmeasured)
+	wantUnmeasured := []string{health.SignalAchievedRate, health.SignalClockSpread}
+	if v.Verdict != health.Degraded || len(v.Invalid) != 0 || !slices.Equal(v.Unmeasured, wantUnmeasured) {
+		t.Errorf("verdict = %s, invalid %v, unmeasured %v (want %v)", v.Verdict, v.Invalid, v.Unmeasured, wantUnmeasured)
+	}
+	if in.CPUP95Percent == nil || math.Abs(*in.CPUP95Percent-30) > 1e-6 || slices.Contains(v.Degraded, health.SignalCPU) {
+		t.Errorf("worker CPU p95 = %v, degraded %v; want 30%%, VALID", in.CPUP95Percent, v.Degraded)
 	}
 	if err := st.Transition(context.Background(), store.Transition{RunID: run, Fence: tok, From: runstate.Stopping, To: runstate.Completed,
 		Verdict: v.Verdict, VerdictDetail: v.Detail()}); err != nil {

@@ -144,6 +144,7 @@ func snapshotRow(s *transport.Snapshot) (store.SnapshotRow, error) {
 		IntervalNS: s.IntervalNS,
 		Counts: store.Counts{Intended: s.Intended, OK: s.OK, Err: s.Errors, Timeout: s.Timeouts,
 			Dropped: s.Dropped, Unfinished: s.Unfinished, Clamped: s.Clamped},
+		CPU:   store.CPU{NS: s.CPUNS, WindowNS: s.CPUWindowNS, GOMAXPROCS: s.GOMAXPROCS},
 		Final: s.Final, Reason: string(s.Reason),
 	}
 	var err error
@@ -162,7 +163,7 @@ func snapshotRow(s *transport.Snapshot) (store.SnapshotRow, error) {
 func sameSnapshot(a, b store.SnapshotRow) bool {
 	if a.RunID != b.RunID || a.WorkerID != b.WorkerID || a.Seq != b.Seq ||
 		a.IntervalStartNS != b.IntervalStartNS || a.IntervalEndNS != b.IntervalEndNS || a.IntervalNS != b.IntervalNS ||
-		a.Counts != b.Counts || a.Final != b.Final || a.Reason != b.Reason {
+		a.Counts != b.Counts || a.CPU != b.CPU || a.Final != b.Final || a.Reason != b.Reason {
 		return false
 	}
 	al, ag, as, err1 := decodeHists(a.Hists)

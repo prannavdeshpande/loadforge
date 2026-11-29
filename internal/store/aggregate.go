@@ -82,12 +82,8 @@ func (s *Store) Streams(ctx context.Context, runID string) ([]StreamStatus, erro
 
 // GetSnapshot reads one stored snapshot.
 func (s *Store) GetSnapshot(ctx context.Context, runID, workerID string, seq uint64) (SnapshotRow, error) {
-	var r SnapshotRow
-	err := s.pool.QueryRow(ctx, `SELECT `+snapshotColumns+` FROM run_snapshots
-		WHERE run_id = $1 AND worker_id = $2 AND seq = $3`, runID, workerID, seq).Scan(
-		&r.RunID, &r.WorkerID, &r.Seq, &r.IntervalStartNS, &r.IntervalEndNS, &r.IntervalNS,
-		&r.Intended, &r.OK, &r.Err, &r.Timeout, &r.Dropped, &r.Unfinished, &r.Clamped,
-		&r.Latency, &r.Lag, &r.SendDelay, &r.Final, &r.Reason)
+	r, err := scanSnapshot(s.pool.QueryRow(ctx, `SELECT `+snapshotColumns+` FROM run_snapshots
+		WHERE run_id = $1 AND worker_id = $2 AND seq = $3`, runID, workerID, seq))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SnapshotRow{}, fmt.Errorf("%w: snapshot %s/%s/%d", ErrNotFound, runID, workerID, seq)
 	}
@@ -104,10 +100,8 @@ func (s *Store) ForEachSnapshot(ctx context.Context, runID string, fn func(Snaps
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var r SnapshotRow
-		if err := rows.Scan(&r.RunID, &r.WorkerID, &r.Seq, &r.IntervalStartNS, &r.IntervalEndNS, &r.IntervalNS,
-			&r.Intended, &r.OK, &r.Err, &r.Timeout, &r.Dropped, &r.Unfinished, &r.Clamped,
-			&r.Latency, &r.Lag, &r.SendDelay, &r.Final, &r.Reason); err != nil {
+		r, err := scanSnapshot(rows)
+		if err != nil {
 			return err
 		}
 		if err := fn(r); err != nil {
@@ -224,8 +218,8 @@ func (s *Store) FinalizeCandidates(ctx context.Context) ([]FinalizeCandidate, er
 }
 
 // VerdictInputs assembles the health signals for a run from Postgres, with
-// the run's thresholds. Nothing reports worker CPU or the dispatch window
-// yet, so those signals are unmeasured. Aborted reflects the stored state;
+// the run's thresholds. Worker CPU p95 comes from run_results (§4.5); the
+// dispatch window is not reported yet, so that signal is unmeasured. Aborted reflects the stored state;
 // a controller about to abort sets it itself.
 func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs, health.Thresholds, error) {
 	run, err := s.GetRun(ctx, runID)
@@ -271,6 +265,7 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 			lag := res.LagP99
 			in.LagP99US = &lag
 		}
+		in.CPUP95Percent = res.CPUP95Pct
 	}
 
 	err = s.pool.QueryRow(ctx, `SELECT

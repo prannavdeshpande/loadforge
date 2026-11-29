@@ -37,7 +37,21 @@ func snap(run, w string, seq uint64, latUS ...int64) *transport.Snapshot {
 		IntervalStart: start, IntervalEnd: start.Add(time.Second), IntervalNS: int64(time.Second),
 		Latency: hist(latUS...), SendDelay: hist(lags...), DispatchLag: hist(lags...),
 		Intended: int64(len(latUS)), OK: int64(len(latUS)),
+		// 30% of 2 processors over the second.
+		CPUNS: int64(600 * time.Millisecond), CPUWindowNS: int64(time.Second), GOMAXPROCS: 2,
 	}
+}
+
+// withCPU sets s's CPU reading to pct percent of its 2 processors over its
+// second; a negative pct means no reading.
+func withCPU(s *transport.Snapshot, pct float64) *transport.Snapshot {
+	if pct < 0 {
+		s.CPUNS, s.CPUWindowNS = 0, 0
+		return s
+	}
+	s.CPUWindowNS = int64(time.Second)
+	s.CPUNS = int64(pct / 100 * 2 * float64(time.Second))
+	return s
 }
 
 func final(s *transport.Snapshot) *transport.Snapshot {

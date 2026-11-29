@@ -16,8 +16,9 @@ import (
 const SnapshotTopic = "loadforge.hdr.snapshots"
 
 // SnapshotVersion is the payload version written by Encode. Decode rejects
-// any other. Version 2 added the required interval_ns field.
-const SnapshotVersion = 2
+// any other. Version 2 added the required interval_ns field; version 3 the
+// required CPU fields cpu_ns, cpu_window_ns and gomaxprocs.
+const SnapshotVersion = 3
 
 // StopReason says why a worker's stream ended. It is set only on the final
 // snapshot.
@@ -65,6 +66,15 @@ type Snapshot struct {
 	Unfinished int64
 	Clamped    int64
 
+	// CPU is the worker process's CPU use over this interval (design.md
+	// §4.3, §5): CPUNS of user plus system time over CPUWindowNS on the
+	// monotonic clock, with GOMAXPROCS processors. CPUWindowNS = 0 means no
+	// reading (a run that never started, or a platform or call that could
+	// not measure it); CPUNS is then 0 too.
+	CPUNS       int64
+	CPUWindowNS int64
+	GOMAXPROCS  int64
+
 	Final  bool
 	Reason StopReason // set if and only if Final
 }
@@ -90,6 +100,15 @@ func (s *Snapshot) Validate() error {
 	}
 	if s.IntervalNS < 0 {
 		return fmt.Errorf("transport: snapshot interval_ns %d is negative", s.IntervalNS)
+	}
+	if s.CPUNS < 0 || s.CPUWindowNS < 0 {
+		return fmt.Errorf("transport: snapshot cpu_ns %d or cpu_window_ns %d is negative", s.CPUNS, s.CPUWindowNS)
+	}
+	if s.CPUWindowNS == 0 && s.CPUNS != 0 {
+		return fmt.Errorf("transport: snapshot has cpu_ns %d without a cpu window", s.CPUNS)
+	}
+	if s.GOMAXPROCS < 1 {
+		return fmt.Errorf("transport: snapshot gomaxprocs %d is below 1", s.GOMAXPROCS)
 	}
 	for _, h := range []struct {
 		name string
@@ -163,7 +182,13 @@ const (
 	fFinal         protowire.Number = 17
 	fReason        protowire.Number = 18
 	fIntervalNS    protowire.Number = 19 // monotonic length, required since version 2
+	fCPUNS         protowire.Number = 20 // process CPU time in the interval, required since version 3
+	fCPUWindowNS   protowire.Number = 21 // monotonic time the CPU reading covers; 0 = no reading
+	fGOMAXPROCS    protowire.Number = 22 // the worker's GOMAXPROCS, ≥ 1
 )
+
+// lastKnownField is the highest field number this version defines.
+const lastKnownField = fGOMAXPROCS
 
 // EncodeSnapshot validates s and serialises it.
 func EncodeSnapshot(s *Snapshot) ([]byte, error) {
@@ -187,6 +212,9 @@ func EncodeSnapshot(s *Snapshot) ([]byte, error) {
 	sint(fIntervalStart, s.IntervalStart.UnixNano())
 	sint(fIntervalEnd, s.IntervalEnd.UnixNano())
 	sint(fIntervalNS, s.IntervalNS)
+	sint(fCPUNS, s.CPUNS)
+	sint(fCPUWindowNS, s.CPUWindowNS)
+	sint(fGOMAXPROCS, s.GOMAXPROCS)
 	for _, h := range []struct {
 		n protowire.Number
 		h *hdrhistogram.Histogram
@@ -229,7 +257,7 @@ func DecodeSnapshot(b []byte) (*Snapshot, error) {
 		b = b[n:]
 		// Known fields are singular. Unknown ones may be repeated in a
 		// later version.
-		if seen[num] && num >= fVersion && num <= fIntervalNS {
+		if seen[num] && num >= fVersion && num <= lastKnownField {
 			return nil, fmt.Errorf("transport: snapshot: field %d repeated", num)
 		}
 		seen[num] = true
@@ -291,6 +319,12 @@ func DecodeSnapshot(b []byte) (*Snapshot, error) {
 			s.Reason, err = StopReason(raw), wantType(num, typ, protowire.BytesType)
 		case fIntervalNS:
 			s.IntervalNS, err = sint64(num, typ, v)
+		case fCPUNS:
+			s.CPUNS, err = sint64(num, typ, v)
+		case fCPUWindowNS:
+			s.CPUWindowNS, err = sint64(num, typ, v)
+		case fGOMAXPROCS:
+			s.GOMAXPROCS, err = sint64(num, typ, v)
 		}
 		if err != nil {
 			return nil, err
@@ -304,6 +338,9 @@ func DecodeSnapshot(b []byte) (*Snapshot, error) {
 	}
 	if !seen[fIntervalNS] {
 		return nil, errors.New("transport: snapshot interval_ns is missing")
+	}
+	if !seen[fCPUNS] || !seen[fCPUWindowNS] || !seen[fGOMAXPROCS] {
+		return nil, errors.New("transport: snapshot cpu_ns, cpu_window_ns or gomaxprocs is missing")
 	}
 	s.IntervalStart, s.IntervalEnd = time.Unix(0, start), time.Unix(0, end)
 	if err := s.Validate(); err != nil {

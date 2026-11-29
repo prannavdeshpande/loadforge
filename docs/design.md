@@ -1,6 +1,6 @@
 # LoadForge design
 
-Status: Phase 4 (control plane) · Last updated: 2026-11-21
+Status: Phase 4 (control plane), worker CPU signal · Last updated: 2026-11-29
 
 ## 1. Goals and non-goals
 
@@ -55,9 +55,9 @@ Postgres holds everything that has to be durable or auditable:
 | `run_events` | Append-only log of state transitions, commands (logged before they are sent, §3.3), acks, stop requests and recoveries |
 | `run_workers` | Workers joined to a run, their PREPARE ack data (clock offset, capacity) |
 | `run_seconds` | Per-second merged histogram and counts from the aggregator |
-| `run_snapshots` | Every ingested snapshot, keyed `(run_id, worker_id, seq)` so redelivery is stored once (§4.4) |
+| `run_snapshots` | Every ingested snapshot, keyed `(run_id, worker_id, seq)` so redelivery is stored once, with its CPU reading (migration 0004, §4.4) |
 | `snapshot_rejects` | Kafka messages that failed to decode or validate, keyed by `(topic, partition, offset)` |
-| `run_results` | Final merged histogram, percentiles and health summary |
+| `run_results` | Final merged histogram, percentiles and health summary, including worker CPU p95 (migration 0004, §4.5) |
 | `calibration_profiles` | Output of `cmd/calibrate` (migration 0003): one append-only row per calibration; the latest `measured_at` per host class wins (§9) |
 | `schema_migrations` | Applied migrations with their SHA-256, maintained by `store.Migrate` |
 
@@ -114,8 +114,11 @@ A closed-loop generator waits for a response before sending the next request. Wh
 ### 4.3 Per-second snapshots
 - Every second a worker swaps its active histogram for a fresh one (double buffering, no lock on the hot path) and publishes a snapshot.
 - Topic: `loadforge.hdr.snapshots`. Key: `{run_id}:{worker_id}`, so each worker's snapshots go in order to one partition.
-- Payload (protobuf, hand-encoded in `internal/transport/snapshot.go`, which holds the field numbers): `version, run_id, worker_id, seq, interval_start, interval_end, latency_hist, lag_hist, send_delay_hist, ok, err, timeout, generator_dropped, intended, unfinished, clamped, final, reason, interval_ns`.
-  - The current version is **2**. Version 2 added `interval_ns` (field 19) and requires it; a decoder rejects any other version.
+- Payload (protobuf, hand-encoded in `internal/transport/snapshot.go`, which holds the field numbers): `version, run_id, worker_id, seq, interval_start, interval_end, latency_hist, lag_hist, send_delay_hist, ok, err, timeout, generator_dropped, intended, unfinished, clamped, final, reason, interval_ns, cpu_ns, cpu_window_ns, gomaxprocs`.
+  - The current version is **3**. Version 2 added `interval_ns` (field 19); version 3 added `cpu_ns`, `cpu_window_ns` and `gomaxprocs` (fields 20–22). All are required, and a decoder rejects any other version, so aggregators and workers are upgraded together with no run in flight: a version 2 snapshot reaching a version 3 aggregator is rejected, which counts as a protocol violation for its run.
+  - `cpu_ns` is the worker process's CPU time (user + system, `getrusage(RUSAGE_SELF)`, via `internal/procstat`) over `cpu_window_ns` on its monotonic clock; `gomaxprocs` is its `GOMAXPROCS`. CPU percent is `cpu_ns ÷ (cpu_window_ns × gomaxprocs) × 100`, the quantity calibration bounds (§9). It covers the whole process: engine, Kafka and NATS clients, GC.
+  - Readings are taken only on the emitter's rotation goroutine, never on the dispatch path: a baseline at `t_0` (not when the START barrier is armed), one after each rotation and one for the final snapshot. Consecutive windows meet end to start, so no CPU time falls between snapshots. Each is one syscall per second and no heap allocation.
+  - `cpu_window_ns = 0` means no reading (then `cpu_ns = 0`): a run stopped before START, a platform without `getrusage`, or a failed call. A failed reading also leaves the next snapshot without one, since it has no baseline. A worker never sends an estimate in place of a reading.
   - `interval_ns` is the interval's length on the worker's monotonic clock. The worker takes it from the engine's interval before writing the wall-clock labels, which carry no monotonic reading. An interval from a run that never started has length 0.
   - Histograms are HDR V2 compressed (base64, the HDR interchange format) and must cover 1µs–60s at 3 significant digits; a decoder rejects any other range.
   - `intended` is the number of requests released in the interval. The verdict needs it for "dropped ÷ intended" and "achieved ÷ target rate".
@@ -137,10 +140,11 @@ Kafka delivers at least once. The aggregator writes are safe without a lease bec
 - A `run_seconds` row is replaced only by a merge of **at least as many** snapshots (`snapshots_merged`). Snapshots never change and only accumulate, so the merge with more inputs is the newer one, and a slow aggregator can't overwrite a fresher merge.
 - `run_results` is written once (`ON CONFLICT DO NOTHING`).
 - `run_snapshots.interval_ns` is the interval's length on the worker's monotonic clock, carried by snapshot field `interval_ns` (§4.3). Summed into `run_seconds.interval_ns_total` and `run_results.interval_ns_total`, it gives worker-seconds of recording without subtracting wall-clock labels. It is **not** the dispatch window: the final interval runs until the drain ends, and the emitter keeps rotating during a long drain, so it includes time in which nothing was intended (§5, §7).
+- `run_snapshots.cpu_ns`, `cpu_window_ns` and `gomaxprocs` (migration 0004) store the snapshot's CPU reading. They are NULL only on rows stored before version 3, which read as no reading. A redelivery must match them too; a different reading under a stored seq is a reused seq and is rejected.
 
 ### 4.5 The aggregator (`internal/aggregator`, `cmd/aggregator`)
 **Ingest.** One Kafka consumer group (`loadforge-aggregator`) reads `loadforge.hdr.snapshots`. Offsets are committed only for records marked after their Postgres write committed (`AutoCommitMarks`, with marks committed on revoke and on shutdown), and a rebalance waits until the current poll is handled. A Postgres failure is retried with backoff and never skipped, so the partition waits instead of losing a snapshot. For each record:
-1. Decode the payload (v2, standard histogram ranges, the counter invariants).
+1. Decode the payload (v3, standard histogram ranges, the counter invariants, the CPU fields).
 2. Check the key equals `{run_id}:{worker_id}` from the payload.
 3. Check the worker is a member of the run (`run_workers`).
 4. Check the record against the worker's stream: no seq after its final seq (from the STOP ack, else from a stored final snapshot); a final snapshot exactly at the final seq and nowhere else; no final snapshot below a stored seq.
@@ -154,6 +158,7 @@ A record failing steps 1–5 goes to `snapshot_rejects`, attributed to the run w
 - Expected snapshots per worker are `final_seq + 1` when the final seq is known.
 - A worker whose stream never ended (lost, or finalization forced) is expected to have reached the highest seq any member reached. That is a lower bound, so completeness is never overstated.
 - `rejected_snapshots` counts the run's rejects.
+- **Worker CPU p95** (`run_results.cpu_p95_pct`, from `cpu_samples` snapshots): for each member, the nearest-rank p95 (always one of the samples, never interpolated) of CPU percent over the snapshots in its stream that released requests (`intended > 0`); the run's figure is the highest across members. Drain-only snapshots are left out, since their low CPU would flatter the generator. It is NULL, so unmeasured (§5), if any member released requests in a snapshot without a CPU reading, if none of a member's stream is stored, or if no member released anything: the maximum over only the workers that reported could understate it.
 
 **Who writes the verdict.** The aggregator holds no lease, so it never writes `runs`. The controller builds the inputs with `store.VerdictInputs`, calls `health.Evaluate` and moves the run to its terminal state with the verdict and `verdict_detail` in one fenced `Transition`. Before then `run_results` is internal and is never displayed.
 
@@ -180,12 +185,12 @@ How each signal is measured (`internal/health`):
 | Achieved ÷ target rate | Σintended ÷ (per-worker rate × Σdispatch window) | **always, for now:** workers do not report their dispatch window (§4.4, §7) |
 | `generator_dropped` ÷ intended | from `run_results` | nothing was released |
 | Snapshot completeness | received ÷ expected snapshots (§4.5) | nothing was expected |
-| Worker CPU p95 | highest p95 across workers | **always, for now:** workers do not report CPU |
+| Worker CPU p95 | `run_results.cpu_p95_pct`: the highest per-worker nearest-rank p95 of per-snapshot CPU percent (§4.3, §4.5) | no result; or a worker that released requests has a snapshot without a CPU reading or no stored snapshots; or nothing was released |
 | Clock offset spread | max − min of `run_workers.clock_offset_ns` | any worker's offset is `NULL` (**always, for now**: §6.1) |
 | Worker lost mid-run | any `run_workers.lost` | never |
 | Fencing or protocol violation | `protocol_violation` events plus `snapshot_rejects` attributed to the run | never |
 
-- **Unmeasured is DEGRADED, never VALID**, and `verdict_detail.unmeasured` lists each one. With CPU, clock offset and dispatch window all unreported today, **no run can be VALID yet**: that is the honest result until those signals are measured.
+- **Unmeasured is DEGRADED, never VALID**, and `verdict_detail.unmeasured` lists each one. With clock offset and dispatch window still unreported, **no run can be VALID yet**: that is the honest result until those signals are measured. Worker CPU is measured (snapshot version 3) and can by itself make a run DEGRADED or INVALID.
 - With no `run_results` row, every snapshot-derived signal is unmeasured.
 - An `ABORTED` run is INVALID whatever its signals.
 - **A stream that ended early aborts the run.** If any member's stored final snapshot has reason `deadman` or `shutdown`, that worker stopped generating load before the run's end (for example on a one-way partition that dropped controller heartbeats but not the worker's). The controller then records the run ABORTED / INVALID instead of COMPLETED (`FinalReasons`, §8.4).
@@ -261,8 +266,8 @@ controller                                   workers (all N)
 - **Recovering a run that only needed its verdict.** A run found orphaned in STOPPING with every `final_seq` recorded is aborted (§8.6), although its data may be complete. Resuming finalization and computing the real verdict is possible but would need every recorded ack re-checked; deferred.
 - ~~Exactly-once versus at-least-once snapshot ingestion~~: resolved, at-least-once with deduplication in Postgres (§4.4).
 - Clock-sync requirement for workers (chrony on the host versus measuring the offset at PREPARE).
-- Whether DEGRADED thresholds should come from each host's calibration profile. Profiles now exist (§9), but no threshold reads them yet.
-- **Worker CPU p95** is still unmeasured: workers do not report CPU during a run. The next step is a per-snapshot CPU figure (snapshot version 3), judged against the calibrated headroom.
+- Whether DEGRADED thresholds should come from each host's calibration profile. Profiles now exist (§9), and workers report CPU as the same quantity calibration measures (§4.3), but the CPU bounds are still the fixed defaults (70% / 85%, or per-run overrides); no threshold reads a profile yet.
+- ~~Worker CPU p95 is unmeasured~~: resolved, per-snapshot CPU in snapshot version 3 (§4.3, §4.5).
 - **Achieved ÷ target rate needs a dispatch window.** Σ`interval_ns` includes the drain after the last release, so a target that stalls at the end would read as a generator falling short. And because the engine never skips a request, Σintended always matches the schedule's count for the window that was dispatched, so the ratio as specified can only detect a dispatcher cut off early. Until this is decided, the signal is unmeasured (DEGRADED). One option is for each snapshot to carry the part of its interval during which the dispatcher was scheduling.
 
 ## 8. Control plane (`internal/controlplane`, `cmd/controlplane`)
@@ -312,7 +317,7 @@ calibrate run -host-class NAME [-out profile.json] [-pg DSN] [-target URL]
 
 1. **Jitter baseline.** The real engine, with the HTTP client a worker uses, runs at 100 req/s for 20s on the idle generator. Dispatch lag p50 / p99 / p999 / max is what the host adds to every schedule before any load.
 2. **Capacity ramp.** 500, 1000, 2000, … req/s (`-start-rate`, `-factor`, up to `-max-rate`), 10s per step, with a 2s pause between measurements. A step passes only if dispatch-lag p99 ≤ 1ms, `generator_dropped` = 0 and process CPU ≤ 70%: the VALID bounds of §5. The ramp stops at the first failing step. **Capacity is the last passing rate**, never interpolated, and 0 if the first step failed. If every step passed, capacity is at least `-max-rate` and the output says so.
-3. **CPU** is the process's user + system time (`getrusage`) over the step, including its drain, divided by wall time × GOMAXPROCS. It is only measured on unix; elsewhere calibration fails rather than leave the CPU limit unjudged.
+3. **CPU** is the process's user + system time (`getrusage`) over the step, including its drain, divided by elapsed monotonic time × GOMAXPROCS. It is measured through `internal/procstat`, the same code workers use for their per-snapshot CPU (§4.3), so the bound calibration applies and the one the verdict applies are the same quantity. It is only measured on unix; elsewhere calibration fails rather than leave the CPU limit unjudged.
 4. **Target.** By default a zero-latency stub runs in the same process on loopback. It shares the CPU with the generator, so capacity is **conservative**. `-target URL` calibrates against an external stub (`calibrate serve`) instead; the profile records which.
 
 **The profile** (JSON, `MethodVersion` 1) holds the host class, hostname, CPU count, GOMAXPROCS, Go version, target, jitter, limits, every step and `measured_at`. It is written to `-out` and/or appended to `calibration_profiles`. `MethodVersion` changes whenever the method does, and a worker refuses a profile with another version.

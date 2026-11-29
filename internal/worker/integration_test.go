@@ -162,7 +162,7 @@ func TestIntegrationKafkaOrderingPerWorker(t *testing.T) {
 		em := NewEmitter(ctx, runID, w, pub, EmitterConfig{Period: time.Hour, Buffer: 32, PublishTimeout: 10 * time.Second})
 		start := time.Now()
 		for range 15 {
-			em.emit(ctx, oneOK(start, start.Add(time.Second)), "")
+			em.emit(ctx, oneOK(start, start.Add(time.Second)), "", cpuSample{})
 			start = start.Add(time.Second)
 		}
 		if _, err := em.Finish(ctx, oneOK(start, start.Add(time.Second)), transport.ReasonCompleted); err != nil {

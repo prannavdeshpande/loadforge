@@ -30,6 +30,7 @@ func validSnapshot() *Snapshot {
 		SendDelay:   histOf(10, 20, 30, 40),
 		DispatchLag: histOf(1, 2, 3, 4, 5),
 		Intended:    5, OK: 2, Errors: 1, Timeouts: 1, Dropped: 1, Clamped: 1,
+		CPUNS: 1_250_000_000, CPUWindowNS: int64(time.Second) + 911, GOMAXPROCS: 4,
 	}
 }
 
@@ -58,6 +59,7 @@ func TestSnapshotRoundTripKeepsEveryField(t *testing.T) {
 			s.Intended, s.OK, s.Errors, s.Timeouts, s.Dropped, s.Clamped = 0, 0, 0, 0, 0, 0
 			s.Unfinished = 3 // cut off while queued: counted, no latency
 		}},
+		{"no cpu reading", func(s *Snapshot) { s.CPUNS, s.CPUWindowNS = 0, 0 }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			want := validSnapshot()
@@ -142,13 +144,22 @@ func TestSnapshotDecodeRejectsBadInput(t *testing.T) {
 	}
 	// A version 1 payload: version 1 and no interval_ns.
 	v1 := setVersion(dropField(fIntervalNS), 1)
+	// A version 2 payload: version 2 and no CPU fields.
+	v2 := setVersion(dropField(fCPUNS), 2)
+	v2 = dropFieldFrom(dropFieldFrom(v2, fCPUWindowNS), fGOMAXPROCS)
 	wideHist, _ := hdrhistogram.New(1, 3_600_000_000, 3).Encode(hdrhistogram.V2CompressedEncodingCookieBase)
 
 	for name, b := range map[string][]byte{
 		"empty":                    nil,
 		"truncated":                good[:len(good)/2],
 		"version 1":                v1,
-		"unknown version":          withVersion(3),
+		"version 2":                v2,
+		"version 2 tag on v3 body": withVersion(2),
+		"unknown version":          withVersion(4),
+		"no cpu_ns":                dropField(fCPUNS),
+		"no cpu_window_ns":         dropField(fCPUWindowNS),
+		"no gomaxprocs":            dropField(fGOMAXPROCS),
+		"repeated cpu field":       withVarint(good, fGOMAXPROCS, protowire.EncodeZigZag(8)),
 		"no interval_ns":           dropField(fIntervalNS),
 		"no version":               withVersion(0),
 		"repeated known field":     withField(fRunID, []byte("run-2")),
@@ -162,6 +173,26 @@ func TestSnapshotDecodeRejectsBadInput(t *testing.T) {
 			t.Errorf("%s: decoded without error", name)
 		}
 	}
+}
+
+// dropFieldFrom removes every occurrence of field n from b.
+func dropFieldFrom(b []byte, n protowire.Number) []byte {
+	var out []byte
+	for len(b) > 0 {
+		num, typ, tn := protowire.ConsumeTag(b)
+		fn := protowire.ConsumeFieldValue(num, typ, b[tn:])
+		if num != n {
+			out = append(out, b[:tn+fn]...)
+		}
+		b = b[tn+fn:]
+	}
+	return out
+}
+
+func withVarint(b []byte, n protowire.Number, v uint64) []byte {
+	out := append([]byte(nil), b...)
+	out = protowire.AppendTag(out, n, protowire.VarintType)
+	return protowire.AppendVarint(out, v)
 }
 
 // setVersion rewrites the version, which Encode always writes first.
@@ -188,6 +219,10 @@ func TestSnapshotValidateRejectsInconsistentData(t *testing.T) {
 		"final without reason": func(s *Snapshot) { s.Final = true },
 		"reason without final": func(s *Snapshot) { s.Reason = ReasonStop },
 		"unknown reason":       func(s *Snapshot) { s.Final, s.Reason = true, "bored" },
+		"negative cpu_ns":      func(s *Snapshot) { s.CPUNS = -1 },
+		"negative cpu window":  func(s *Snapshot) { s.CPUWindowNS = -1 },
+		"cpu without window":   func(s *Snapshot) { s.CPUWindowNS = 0 },
+		"zero gomaxprocs":      func(s *Snapshot) { s.GOMAXPROCS = 0 },
 	} {
 		s := validSnapshot()
 		mut(s)

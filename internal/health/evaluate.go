@@ -41,7 +41,7 @@ type Inputs struct {
 
 	ExpectedSnapshots, ReceivedSnapshots int64
 
-	CPUP95Percent  *float64 // highest p95 across workers; nil = unmeasured
+	CPUP95Percent  *float64 // highest per-worker p95 (run_results.cpu_p95_pct); nil = unmeasured
 	ClockOffsetsNS []*int64 // one per worker; any nil makes the spread unmeasured
 
 	LostWorkers        []string
@@ -188,9 +188,14 @@ func Evaluate(in Inputs, t Thresholds) (Result, error) {
 			Detail: fmt.Sprintf("%d of %d snapshots", in.ReceivedSnapshots, in.ExpectedSnapshots)})
 	}
 
-	if in.CPUP95Percent == nil {
-		add(unmeasured(SignalCPU, "workers do not report CPU"))
-	} else {
+	// Worker CPU comes from the snapshots (design.md §4.5), so it needs a
+	// result like the other snapshot-derived signals.
+	switch {
+	case !in.HasResult:
+		add(unmeasured(SignalCPU, noResult))
+	case in.CPUP95Percent == nil:
+		add(unmeasured(SignalCPU, "not every worker that released requests reported CPU for each of those snapshots"))
+	default:
 		v := *in.CPUP95Percent
 		add(Signal{Name: SignalCPU, Value: num(v), Unit: "percent", Verdict: lowerIsBetter(v, t.CPUValid, t.CPUDegraded)})
 	}

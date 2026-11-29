@@ -17,6 +17,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/loadforge/loadforge/internal/engine"
+	"github.com/loadforge/loadforge/internal/procstat"
 	"github.com/loadforge/loadforge/internal/safety"
 	"github.com/loadforge/loadforge/internal/transport"
 )
@@ -36,6 +37,10 @@ type Config struct {
 	SnapshotBuffer    int           // 60 snapshots
 	PublishTimeout    time.Duration // 10s per snapshot
 	FinalTimeout      time.Duration // 30s for the final snapshot to be delivered
+
+	// CPU reads process CPU time for snapshots; nil means procstat.Now.
+	// Tests inject a fake to report a chosen CPU percent.
+	CPU procstat.Source
 }
 
 func (c *Config) setDefaults() {
@@ -450,6 +455,7 @@ func (w *Worker) deadmanTripped(r *run) {
 func (w *Worker) newEmitter(r *run) *Emitter {
 	return NewEmitter(w.ctx, r.id, w.cfg.ID, w.pub, EmitterConfig{
 		Period: w.cfg.SnapshotPeriod, Buffer: w.cfg.SnapshotBuffer, PublishTimeout: w.cfg.PublishTimeout,
+		CPU: w.cfg.CPU,
 	})
 }
 

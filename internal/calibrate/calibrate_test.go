@@ -190,22 +190,6 @@ func TestProfileValidateAndStrictDecode(t *testing.T) {
 	}
 }
 
-func TestProcessCPUAdvances(t *testing.T) {
-	a, err := processCPU()
-	if err != nil {
-		t.Skip(err)
-	}
-	deadline := time.Now().Add(50 * time.Millisecond)
-	x := 0
-	for time.Now().Before(deadline) {
-		x++
-	}
-	b, _ := processCPU()
-	if b <= a || x == 0 {
-		t.Errorf("CPU time %v then %v", a, b)
-	}
-}
-
 // TestCalibrateAgainstTheInProcessStub runs the real engine: a short
 // jitter baseline and a two-step ramp. It checks that everything is
 // measured and recorded, not how fast this machine is.

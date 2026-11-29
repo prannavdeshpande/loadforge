@@ -17,6 +17,7 @@ func aggSnapshot(run, w string, seq uint64, final bool) SnapshotRow {
 		RunID: run, WorkerID: w, Seq: seq, IntervalStartNS: seqNS(seq), IntervalEndNS: seqNS(seq + 1),
 		IntervalNS: 1e9, Counts: Counts{Intended: 10, OK: 10},
 		Hists: Hists{Latency: []byte("l"), Lag: []byte("g"), SendDelay: []byte("s")},
+		CPU:   CPU{NS: 3e8, WindowNS: 1e9, GOMAXPROCS: 2},
 	}
 	if final {
 		r.Final, r.Reason = true, "stop"

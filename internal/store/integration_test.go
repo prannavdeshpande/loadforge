@@ -514,7 +514,8 @@ func TestIntegrationSnapshotInsertDedupes(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)
 	row := SnapshotRow{RunID: "run-snap", WorkerID: "w1", Seq: 4, IntervalStartNS: 1, IntervalEndNS: 2, IntervalNS: 1_000_000_000,
-		Counts: Counts{Intended: 100, OK: 98, Err: 1, Timeout: 1}, Hists: hists(1)}
+		Counts: Counts{Intended: 100, OK: 98, Err: 1, Timeout: 1}, Hists: hists(1),
+		CPU: CPU{NS: 3e8, WindowNS: 1e9, GOMAXPROCS: 2}}
 	if ins, err := s.InsertSnapshot(ctx, row); err != nil || !ins {
 		t.Fatalf("first insert: %v %v", ins, err)
 	}
