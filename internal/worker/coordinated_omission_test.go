@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/loadforge/loadforge/internal/engine"
+	"github.com/loadforge/loadforge/internal/procstat"
 	"github.com/loadforge/loadforge/internal/timingtest"
 	"github.com/loadforge/loadforge/internal/transport"
 )
@@ -87,6 +88,17 @@ func TestSnapshotsCarryTheStall(t *testing.T) {
 	}
 	if stallSnap == nil || us(stallSnap.Latency.Max()) < 1900*time.Millisecond {
 		t.Errorf("the snapshot covering 3.5s does not hold the stalled completions")
+	}
+	// CPU is read on the rotation goroutine with the production source,
+	// alongside the dispatch-lag bound above: every snapshot that released
+	// requests carries a reading.
+	if _, err := procstat.Now(); err == nil {
+		for _, s := range snaps {
+			if s.Intended > 0 && (s.CPUWindowNS <= 0 || s.GOMAXPROCS < 1) {
+				t.Errorf("seq %d released %d requests with no CPU reading (window %d, gomaxprocs %d)",
+					s.Seq, s.Intended, s.CPUWindowNS, s.GOMAXPROCS)
+			}
+		}
 	}
 	t.Logf("snapshots=%d intended=%d p99=%v max=%v ≥1s=%d lag p99=%v",
 		len(snaps), intended, us(lat.ValueAtQuantile(99)), us(lat.Max()), slow, us(lag.ValueAtQuantile(99)))

@@ -92,7 +92,10 @@ func TestHappyPathCompletesWithVerdict(t *testing.T) {
 	}
 
 	// The verdict is the health engine's on the stored inputs, and it is
-	// never VALID while CPU, clock offset and dispatch window are unreported.
+	// never VALID while clock offset and dispatch window are unreported. The
+	// fake aggregator does not compute worker CPU p95, so CPU is unmeasured
+	// here too; the real aggregator's is covered by the integration tests
+	// (TestIntegrationWorkerCPUVerdict), where the CPU source is controlled.
 	in, th, _ := h.st.VerdictInputs(context.Background(), id)
 	res, err := health.Evaluate(in, th)
 	if err != nil {

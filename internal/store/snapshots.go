@@ -45,6 +45,14 @@ type Percentiles struct {
 	LagP99                   int64 // from the merged dispatch-lag histogram
 }
 
+// CPU is a snapshot's worker CPU reading (design.md §4.3): NS of process
+// CPU time over WindowNS on the worker's monotonic clock, with GOMAXPROCS
+// processors. WindowNS = 0 means no reading. Rows stored before snapshot
+// version 3 read as all zero.
+type CPU struct {
+	NS, WindowNS, GOMAXPROCS int64
+}
+
 // SnapshotRow is one ingested worker snapshot.
 type SnapshotRow struct {
 	RunID, WorkerID string
@@ -55,6 +63,7 @@ type SnapshotRow struct {
 	IntervalNS int64
 	Counts
 	Hists
+	CPU    CPU
 	Final  bool
 	Reason string // set iff Final
 }
@@ -69,6 +78,9 @@ func (s *Store) InsertSnapshot(ctx context.Context, r SnapshotRow) (bool, error)
 	if r.Final != (r.Reason != "") {
 		return false, errors.New("store: a reason must be set on the final snapshot and only there")
 	}
+	if r.CPU.GOMAXPROCS < 1 {
+		return false, fmt.Errorf("store: snapshot %s/%s/%d has gomaxprocs %d", r.RunID, r.WorkerID, r.Seq, r.CPU.GOMAXPROCS)
+	}
 	var reason *string
 	if r.Reason != "" {
 		reason = &r.Reason
@@ -76,21 +88,35 @@ func (s *Store) InsertSnapshot(ctx context.Context, r SnapshotRow) (bool, error)
 	tag, err := s.pool.Exec(ctx, `INSERT INTO run_snapshots (run_id, worker_id, seq,
 			interval_start_ns, interval_end_ns, interval_ns,
 			intended, ok, err, timeout, dropped, unfinished, clamped,
-			latency_hist, lag_hist, send_delay_hist, final, reason)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+			latency_hist, lag_hist, send_delay_hist, final, reason,
+			cpu_ns, cpu_window_ns, gomaxprocs)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 		ON CONFLICT (run_id, worker_id, seq) DO NOTHING`,
 		r.RunID, r.WorkerID, r.Seq, r.IntervalStartNS, r.IntervalEndNS, r.IntervalNS,
 		r.Intended, r.OK, r.Err, r.Timeout, r.Dropped, r.Unfinished, r.Clamped,
-		r.Latency, r.Lag, r.SendDelay, r.Final, reason)
+		r.Latency, r.Lag, r.SendDelay, r.Final, reason,
+		r.CPU.NS, r.CPU.WindowNS, r.CPU.GOMAXPROCS)
 	if err != nil {
 		return false, fmt.Errorf("store: insert snapshot %s/%s/%d: %w", r.RunID, r.WorkerID, r.Seq, err)
 	}
 	return tag.RowsAffected() == 1, nil
 }
 
+// snapshotColumns are read by scanSnapshot. Version 2 rows have NULL CPU
+// columns, which read as no reading.
 const snapshotColumns = `run_id, worker_id, seq, interval_start_ns, interval_end_ns, interval_ns,
 	intended, ok, err, timeout, dropped, unfinished, clamped,
-	latency_hist, lag_hist, send_delay_hist, final, coalesce(reason, '')`
+	latency_hist, lag_hist, send_delay_hist, final, coalesce(reason, ''),
+	coalesce(cpu_ns, 0), coalesce(cpu_window_ns, 0), coalesce(gomaxprocs, 0)`
+
+func scanSnapshot(row pgx.Row) (SnapshotRow, error) {
+	var r SnapshotRow
+	err := row.Scan(&r.RunID, &r.WorkerID, &r.Seq, &r.IntervalStartNS, &r.IntervalEndNS, &r.IntervalNS,
+		&r.Intended, &r.OK, &r.Err, &r.Timeout, &r.Dropped, &r.Unfinished, &r.Clamped,
+		&r.Latency, &r.Lag, &r.SendDelay, &r.Final, &r.Reason,
+		&r.CPU.NS, &r.CPU.WindowNS, &r.CPU.GOMAXPROCS)
+	return r, err
+}
 
 // SnapshotsForSeq returns every worker's snapshot for one second of a run,
 // ordered by worker ID.
@@ -103,10 +129,8 @@ func (s *Store) SnapshotsForSeq(ctx context.Context, runID string, seq uint64) (
 	defer rows.Close()
 	var out []SnapshotRow
 	for rows.Next() {
-		var r SnapshotRow
-		if err := rows.Scan(&r.RunID, &r.WorkerID, &r.Seq, &r.IntervalStartNS, &r.IntervalEndNS, &r.IntervalNS,
-			&r.Intended, &r.OK, &r.Err, &r.Timeout, &r.Dropped, &r.Unfinished, &r.Clamped,
-			&r.Latency, &r.Lag, &r.SendDelay, &r.Final, &r.Reason); err != nil {
+		r, err := scanSnapshot(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -221,6 +245,11 @@ type ResultRow struct {
 	Counts
 	Hists
 	Percentiles
+	// CPUP95Pct is the highest per-worker p95 of CPU percent; nil means
+	// unmeasured (design.md §4.5). CPUSamples is how many snapshots it was
+	// read from.
+	CPUP95Pct  *float64
+	CPUSamples int64
 }
 
 // PutResult writes a run's final result. A result is written once; it
@@ -229,17 +258,22 @@ func (s *Store) PutResult(ctx context.Context, r ResultRow) (bool, error) {
 	if !r.Hists.complete() {
 		return false, errors.New("store: a result needs its histograms")
 	}
+	if r.CPUSamples < 0 || (r.CPUP95Pct != nil && (*r.CPUP95Pct < 0 || r.CPUSamples == 0)) {
+		return false, fmt.Errorf("store: result %s: CPU p95 %v from %d samples", r.RunID, r.CPUP95Pct, r.CPUSamples)
+	}
 	if r.ReceivedSnapshots > r.ExpectedSnapshots {
 		return false, fmt.Errorf("store: %d snapshots received of %d expected", r.ReceivedSnapshots, r.ExpectedSnapshots)
 	}
 	tag, err := s.pool.Exec(ctx, `INSERT INTO run_results (run_id, expected_snapshots, received_snapshots, rejected_snapshots,
 			interval_ns_total, intended, ok, err, timeout, dropped, unfinished, clamped,
-			latency_hist, lag_hist, send_delay_hist, p50_us, p90_us, p99_us, p999_us, max_us, lag_p99_us)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+			latency_hist, lag_hist, send_delay_hist, p50_us, p90_us, p99_us, p999_us, max_us, lag_p99_us,
+			cpu_p95_pct, cpu_samples)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
 		ON CONFLICT (run_id) DO NOTHING`,
 		r.RunID, r.ExpectedSnapshots, r.ReceivedSnapshots, r.RejectedSnapshots,
 		r.IntervalNSTotal, r.Intended, r.OK, r.Err, r.Timeout, r.Dropped, r.Unfinished, r.Clamped,
-		r.Latency, r.Lag, r.SendDelay, r.P50, r.P90, r.P99, r.P999, r.Max, r.LagP99)
+		r.Latency, r.Lag, r.SendDelay, r.P50, r.P90, r.P99, r.P999, r.Max, r.LagP99,
+		r.CPUP95Pct, r.CPUSamples)
 	if err != nil {
 		return false, fmt.Errorf("store: put result %s: %w", r.RunID, err)
 	}
@@ -251,10 +285,12 @@ func (s *Store) GetResult(ctx context.Context, runID string) (ResultRow, error) 
 	var r ResultRow
 	err := s.pool.QueryRow(ctx, `SELECT run_id, expected_snapshots, received_snapshots, rejected_snapshots,
 			interval_ns_total, intended, ok, err, timeout, dropped, unfinished, clamped,
-			latency_hist, lag_hist, send_delay_hist, p50_us, p90_us, p99_us, p999_us, max_us, lag_p99_us
+			latency_hist, lag_hist, send_delay_hist, p50_us, p90_us, p99_us, p999_us, max_us, lag_p99_us,
+			cpu_p95_pct, cpu_samples
 		FROM run_results WHERE run_id = $1`, runID).Scan(&r.RunID, &r.ExpectedSnapshots, &r.ReceivedSnapshots, &r.RejectedSnapshots,
 		&r.IntervalNSTotal, &r.Intended, &r.OK, &r.Err, &r.Timeout, &r.Dropped, &r.Unfinished, &r.Clamped,
-		&r.Latency, &r.Lag, &r.SendDelay, &r.P50, &r.P90, &r.P99, &r.P999, &r.Max, &r.LagP99)
+		&r.Latency, &r.Lag, &r.SendDelay, &r.P50, &r.P90, &r.P99, &r.P999, &r.Max, &r.LagP99,
+		&r.CPUP95Pct, &r.CPUSamples)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ResultRow{}, fmt.Errorf("%w: result for run %s", ErrNotFound, runID)
 	}

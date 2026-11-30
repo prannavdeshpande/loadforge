@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/loadforge/loadforge/internal/store"
@@ -198,6 +199,8 @@ func seqCount(seq uint64) int64 {
 func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store.StreamStatus) (store.ResultRow, error) {
 	expected := ExpectedSeqs(streams)
 	total := NewMerged()
+	cpu := NewCPUStats()
+	stored := map[string]int64{}
 	var (
 		received int64
 		group    []store.SnapshotRow
@@ -223,6 +226,8 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 		group = append(group, r)
 		if want, ok := expected[r.WorkerID]; ok && seqCount(r.Seq) <= want {
 			received++
+			stored[r.WorkerID]++
+			cpu.Add(r)
 			return total.Add(r)
 		}
 		log.Printf("aggregator: run %s: snapshot %s/%d is outside the worker's stream; left out of the result", runID, r.WorkerID, r.Seq)
@@ -247,7 +252,18 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 	if err != nil {
 		return store.ResultRow{}, err
 	}
+	members := make([]string, 0, len(expected))
+	for w := range expected {
+		members = append(members, w)
+	}
+	sort.Strings(members) // the unmeasured reason names the same worker every time
+	cpuP95, cpuSamples, why := cpu.P95(members, stored)
+	if cpuP95 == nil {
+		log.Printf("aggregator: run %s: worker CPU p95 unmeasured: %s", runID, why)
+	}
 	return store.ResultRow{
+		CPUP95Pct:         cpuP95,
+		CPUSamples:        cpuSamples,
 		RunID:             runID,
 		ExpectedSnapshots: want,
 		ReceivedSnapshots: received,

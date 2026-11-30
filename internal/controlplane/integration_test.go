@@ -166,8 +166,9 @@ func (p *teePub) final(runID string) (*transport.Snapshot, time.Time) {
 	return nil, time.Time{}
 }
 
-// addWorkers starts n workers with production timings.
-func (e *itEnv) addWorkers(n int) []string {
+// addWorkers starts n workers with production timings. mut adjusts each
+// worker's config (tests inject a CPU source this way).
+func (e *itEnv) addWorkers(n int, mut ...func(*worker.Config)) []string {
 	e.t.Helper()
 	var ids []string
 	for i := 1; i <= n; i++ {
@@ -185,7 +186,11 @@ func (e *itEnv) addWorkers(n int) []string {
 		}
 		pub := &teePub{KafkaPublisher: kp}
 		nc := e.connect()
-		w, err := worker.New(worker.Config{ID: id, RateCap: 10_000}, nc, pub)
+		cfg := worker.Config{ID: id, RateCap: 10_000}
+		for _, m := range mut {
+			m(&cfg)
+		}
+		w, err := worker.New(cfg, nc, pub)
 		if err != nil {
 			e.t.Fatal(err)
 		}
@@ -341,8 +346,18 @@ func TestIntegrationFullRunWithStall(t *testing.T) {
 	if in.LagP99US != nil {
 		t.Logf("dispatch lag p99 = %dµs", *in.LagP99US)
 	}
-	if v.Verdict != string(health.Degraded) || len(res.Invalid) != 0 || len(res.Unmeasured) != 3 {
-		t.Errorf("verdict %s, invalid %v, unmeasured %v", v.Verdict, res.Invalid, res.Unmeasured)
+	// Worker CPU is measured from the real getrusage readings. All three
+	// workers share this test process, so each reports the whole binary's
+	// CPU; that must still be within the DEGRADED band at 150 req/s.
+	if in.CPUP95Percent == nil {
+		t.Error("worker CPU p95 unmeasured")
+	} else {
+		t.Logf("worker CPU p95 = %.1f%%", *in.CPUP95Percent)
+	}
+	// Only the dispatch window and clock offset are still unreported (§5).
+	wantUnmeasured := []string{health.SignalAchievedRate, health.SignalClockSpread}
+	if v.Verdict != string(health.Degraded) || len(res.Invalid) != 0 || !slices.Equal(res.Unmeasured, wantUnmeasured) {
+		t.Errorf("verdict %s, invalid %v, unmeasured %v (want %v)", v.Verdict, res.Invalid, res.Unmeasured, wantUnmeasured)
 	}
 	r := v.Results
 	if r == nil {

@@ -40,7 +40,7 @@ func TestKafkaPublisherKeepsEachWorkerOnOnePartitionInOrder(t *testing.T) {
 		start := time.Now()
 		for range perWorker - 1 {
 			end := start.Add(time.Second)
-			em.emit(ctx, oneOK(start, end), "")
+			em.emit(ctx, oneOK(start, end), "", cpuSample{})
 			start = end
 		}
 		if _, err := em.Finish(ctx, oneOK(start, start.Add(time.Second)), transport.ReasonStop); err != nil {

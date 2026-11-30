@@ -72,6 +72,17 @@ func TestAckAndRowShapeCheckedBeforeWriting(t *testing.T) {
 	if _, err := s.InsertSnapshot(ctx, SnapshotRow{RunID: "r1", WorkerID: "w1", Hists: h, Final: true}); err == nil {
 		t.Error("final snapshot without reason accepted")
 	}
+	if _, err := s.InsertSnapshot(ctx, SnapshotRow{RunID: "r1", WorkerID: "w1", Hists: h}); err == nil {
+		t.Error("snapshot without gomaxprocs accepted")
+	}
+	p95 := 40.0
+	if _, err := s.PutResult(ctx, ResultRow{RunID: "r1", Hists: h, CPUP95Pct: &p95}); err == nil {
+		t.Error("result with a CPU p95 from no samples accepted")
+	}
+	neg := -1.0
+	if _, err := s.PutResult(ctx, ResultRow{RunID: "r1", Hists: h, CPUP95Pct: &neg, CPUSamples: 3}); err == nil {
+		t.Error("result with a negative CPU p95 accepted")
+	}
 	if _, err := s.UpsertSecond(ctx, SecondRow{RunID: "r1", Hists: h}); err == nil {
 		t.Error("second merged from zero snapshots accepted")
 	}
