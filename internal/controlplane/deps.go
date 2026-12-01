@@ -25,6 +25,7 @@ type Store interface {
 	AppendEvent(ctx context.Context, runID string, fenceToken uint64, e store.Event) error
 	RecordPrepareAck(ctx context.Context, runID string, fenceToken uint64, a transport.Ack) error
 	RecordStopAck(ctx context.Context, runID string, fenceToken uint64, a transport.Ack) error
+	RecordClockOffset(ctx context.Context, runID string, fenceToken uint64, workerID string, off *store.ClockOffset, detail json.RawMessage) error
 	MarkWorkerLost(ctx context.Context, runID string, fenceToken uint64, workerID string, detail json.RawMessage) error
 	RequestFinalize(ctx context.Context, runID string, fenceToken uint64) error
 	RequestStop(ctx context.Context, runID string) error

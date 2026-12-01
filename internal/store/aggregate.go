@@ -247,6 +247,7 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 	}
 	for _, w := range workers {
 		in.ClockOffsetsNS = append(in.ClockOffsetsNS, w.ClockOffsetNS)
+		in.ClockOffsetErrsNS = append(in.ClockOffsetErrsNS, w.ClockOffsetErrNS)
 		if w.Lost {
 			in.LostWorkers = append(in.LostWorkers, w.WorkerID)
 		}

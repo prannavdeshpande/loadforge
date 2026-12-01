@@ -188,8 +188,24 @@ func (s *fakeStore) RecordPrepareAck(_ context.Context, runID string, token uint
 		if err != nil {
 			return err
 		}
-		w.PrepareStatus, w.PrepareDetail, w.ClockOffsetNS, w.CapacityRPS = a.Status, a.Detail, a.ClockOffsetNS, a.CapacityRPS
+		w.PrepareStatus, w.PrepareDetail, w.CapacityRPS = a.Status, a.Detail, a.CapacityRPS
 		s.appendLocked(fr, token, store.Event{Kind: store.EventPrepareAck, WorkerID: a.WorkerID, CmdSeq: a.CmdSeq, Detail: ackDetail(a)}, "", "")
+		return nil
+	})
+}
+
+func (s *fakeStore) RecordClockOffset(_ context.Context, runID string, token uint64, workerID string, off *store.ClockOffset, detail json.RawMessage) error {
+	return s.guarded("clock_offset", runID, token, func(fr *fakeRun) error {
+		w, err := fr.worker(workerID)
+		if err != nil {
+			return err
+		}
+		w.ClockOffsetNS, w.ClockOffsetErrNS = nil, nil
+		if off != nil {
+			o, e := off.OffsetNS, off.ErrNS
+			w.ClockOffsetNS, w.ClockOffsetErrNS = &o, &e
+		}
+		s.appendLocked(fr, token, store.Event{Kind: store.EventClockOffset, WorkerID: workerID, Detail: detail}, "", "")
 		return nil
 	})
 }
@@ -342,6 +358,7 @@ func (s *fakeStore) VerdictInputs(_ context.Context, runID string) (health.Input
 	in := health.Inputs{Aborted: fr.run.State == runstate.Aborted, Workers: len(fr.workers), TargetRatePerWorker: cfg.Rate}
 	for _, w := range fr.workers {
 		in.ClockOffsetsNS = append(in.ClockOffsetsNS, w.ClockOffsetNS)
+		in.ClockOffsetErrsNS = append(in.ClockOffsetErrsNS, w.ClockOffsetErrNS)
 		if w.Lost {
 			in.LostWorkers = append(in.LostWorkers, w.WorkerID)
 		}

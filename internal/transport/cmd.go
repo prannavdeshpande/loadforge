@@ -25,6 +25,10 @@ func RunHeartbeatSubject(runID string) string { return "lf.run." + runID + ".hb"
 // WorkerHeartbeatSubject is where a worker publishes its liveness.
 func WorkerHeartbeatSubject(workerID string) string { return "lf.worker." + workerID + ".hb" }
 
+// ClockSubject is where the controller probes a worker's clock
+// (request/reply, design.md §6.1).
+func ClockSubject(workerID string) string { return "lf.worker." + workerID + ".clock" }
+
 // IDs appear in NATS subjects and in the Kafka key "{run_id}:{worker_id}",
 // so they exclude '.', '*', '>', ':' and whitespace.
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -199,10 +203,15 @@ type Ack struct {
 	Status   AckStatus `json:"status"`
 	Detail   string    `json:"detail,omitempty"`
 
-	// PREPARE only. null means unmeasured, which is always the case for
-	// now; the verdict engine must not treat an unmeasured signal as VALID.
-	ClockOffsetNS *int64   `json:"clock_offset_ns"`
-	CapacityRPS   *float64 `json:"capacity_rps"`
+	// PREPARE only. null means unmeasured; the verdict engine must not
+	// treat an unmeasured signal as VALID.
+	CapacityRPS *float64 `json:"capacity_rps"`
+
+	// START (armed) only: how far the worker's wall clock moved against its
+	// monotonic clock between the first clock probe it answered for the run
+	// and this START. The controller widens the worker's offset error bound
+	// by it. Absent when the worker answered no probe for the run.
+	ClockStepNS *int64 `json:"clock_step_ns,omitempty"`
 
 	// STOP only: the seq of the final snapshot, so the aggregator knows
 	// when the worker's stream is complete.
@@ -219,4 +228,49 @@ type Heartbeat struct {
 type WorkerHeartbeat struct {
 	WorkerID string `json:"worker_id"`
 	RunID    string `json:"run_id,omitempty"`
+}
+
+// ClockProbe asks a prepared worker for its wall clock (design.md §6.1).
+// ProbeSeq numbers the probes of one run per worker, from 1, so a late
+// reply is never paired with a later probe.
+type ClockProbe struct {
+	RunID    string `json:"run_id"`
+	ProbeSeq uint64 `json:"probe_seq"`
+}
+
+// Validate checks a probe.
+func (p *ClockProbe) Validate() error {
+	if err := ValidateID("run_id", p.RunID); err != nil {
+		return err
+	}
+	if p.ProbeSeq == 0 {
+		return errors.New("transport: clock probe without probe_seq")
+	}
+	return nil
+}
+
+// ClockReply answers a ClockProbe. RecvAt is the worker's wall clock when
+// the probe arrived; HoldNS is the time from then until the reply was
+// sent, on the worker's monotonic clock, so the controller can take it out
+// of the round trip.
+type ClockReply struct {
+	WorkerID string    `json:"worker_id"`
+	RunID    string    `json:"run_id"`
+	ProbeSeq uint64    `json:"probe_seq"`
+	RecvAt   time.Time `json:"recv_at"`
+	HoldNS   int64     `json:"hold_ns"`
+}
+
+// Answers reports whether r is a well-formed reply from workerID to p.
+func (r *ClockReply) Answers(workerID string, p ClockProbe) error {
+	switch {
+	case r.WorkerID != workerID || r.RunID != p.RunID || r.ProbeSeq != p.ProbeSeq:
+		return fmt.Errorf("transport: clock reply %s/%s#%d does not answer %s/%s#%d",
+			r.WorkerID, r.RunID, r.ProbeSeq, workerID, p.RunID, p.ProbeSeq)
+	case r.RecvAt.IsZero():
+		return errors.New("transport: clock reply without recv_at")
+	case r.HoldNS < 0:
+		return fmt.Errorf("transport: clock reply hold_ns %d is negative", r.HoldNS)
+	}
+	return nil
 }

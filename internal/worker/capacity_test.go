@@ -28,9 +28,6 @@ func TestCalibratedCapacityIsEnforcedAndReported(t *testing.T) {
 	if a.CapacityRPS == nil || *a.CapacityRPS != 150 {
 		t.Errorf("ready ack capacity %v, want 150", a.CapacityRPS)
 	}
-	if a.ClockOffsetNS != nil {
-		t.Errorf("clock offset %v reported, but it is not measured", *a.ClockOffsetNS)
-	}
 }
 
 func TestNewRejectsAnInvalidCapacity(t *testing.T) {

@@ -254,6 +254,21 @@ func (e *itEnv) waitSeen(c *Controller, ids []string) {
 	})
 }
 
+// waitIdle waits until every worker's heartbeat says it is idle. A run's
+// verdict can be stored before its workers' next heartbeat, and the
+// controller rightly refuses a busy worker.
+func (e *itEnv) waitIdle(c *Controller, ids []string) {
+	e.t.Helper()
+	until(e.t, 10*time.Second, "workers idle", func() bool {
+		for _, id := range ids {
+			if at, runID, ok := c.reg.Last(id); !ok || runID != "" || time.Since(at) > 2*time.Second {
+				return false
+			}
+		}
+		return true
+	})
+}
+
 func until(t *testing.T, timeout time.Duration, what string, ok func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -354,8 +369,9 @@ func TestIntegrationFullRunWithStall(t *testing.T) {
 	} else {
 		t.Logf("worker CPU p95 = %.1f%%", *in.CPUP95Percent)
 	}
-	// Only the dispatch window and clock offset are still unreported (§5).
-	wantUnmeasured := []string{health.SignalAchievedRate, health.SignalClockSpread}
+	// Only the dispatch window is still unreported (§5). The workers share
+	// this host's clock, so the spread is measured and can never be INVALID.
+	wantUnmeasured := []string{health.SignalAchievedRate}
 	if v.Verdict != string(health.Degraded) || len(res.Invalid) != 0 || !slices.Equal(res.Unmeasured, wantUnmeasured) {
 		t.Errorf("verdict %s, invalid %v, unmeasured %v (want %v)", v.Verdict, res.Invalid, res.Unmeasured, wantUnmeasured)
 	}

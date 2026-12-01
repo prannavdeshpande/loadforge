@@ -58,6 +58,11 @@ type driver struct {
 	cmdSeq      uint64         // highest cmd_seq used
 	prepareSent bool
 
+	// Clock probing after PREPARE, and the step each worker reported in
+	// its START ack; recorded together once START is acked.
+	clocks     map[string]clockResult
+	clockSteps map[string]*int64
+
 	// cancel cuts the run's normal course short with a cause (a lost
 	// worker or lease, a heartbeat gap, shutdown). Writes use a context
 	// that is never cancelled: an abort must still be recorded.
@@ -187,6 +192,9 @@ func (d *driver) drive(ctx, rctx context.Context) error {
 	if err := d.prepare(ctx, rctx); err != nil {
 		return err
 	}
+	if err := d.probeClocks(rctx); err != nil {
+		return err
+	}
 	if err := d.transition(ctx, runstate.Ready, nil); err != nil {
 		return err
 	}
@@ -195,6 +203,9 @@ func (d *driver) drive(ctx, rctx context.Context) error {
 		return err
 	}
 	if err := d.transition(ctx, runstate.Running, mustJSON(map[string]any{"start_at": startMono.UTC()})); err != nil {
+		return err
+	}
+	if err := d.recordClocks(ctx); err != nil {
 		return err
 	}
 
@@ -281,6 +292,15 @@ func (d *driver) prepare(ctx, rctx context.Context) error {
 	return nil
 }
 
+// probeClocks measures every member's clock offset (clock.go). A stop
+// request meanwhile aborts the run, as it does during PREPARE.
+func (d *driver) probeClocks(rctx context.Context) error {
+	fctx, done := d.beforeStart(rctx)
+	defer done()
+	d.clocks = probeClocks(fctx, d.c.nc, d.cfg, d.runID, d.members)
+	return context.Cause(fctx)
+}
+
 // start sends START and returns t0 on the monotonic clock.
 func (d *driver) start(ctx, rctx context.Context) (time.Time, error) {
 	fctx, done := d.beforeStart(rctx)
@@ -299,6 +319,12 @@ func (d *driver) start(ctx, rctx context.Context) (time.Time, error) {
 	res, err := fanout(fctx, d.c.nc, d.cfg, cmd, d.members, ackBy, func(a transport.Ack) bool {
 		switch a.Status {
 		case transport.StatusArmed, transport.StatusNack:
+			if a.Status == transport.StatusArmed {
+				if d.clockSteps == nil {
+					d.clockSteps = map[string]*int64{}
+				}
+				d.clockSteps[a.WorkerID] = a.ClockStepNS
+			}
 			if werr := d.logAck(ctx, a); werr != nil {
 				stop = werr
 			} else if a.Status == transport.StatusNack {

@@ -16,6 +16,7 @@ var appliedChecksums = map[int]string{
 	2: "e6148d80ff015004b89c7e36fcdd4c0f2fc2a3ee31653a7997a5883a92141e99", // 0002_stop_requested
 	3: "44cfc60bdd5cb72513b9c511676ff6ad3b58c22ce7a0b1fcabd29d52b6fe793f", // 0003_calibration_profiles
 	4: "ff782c95617d099d416d04fa6a0891be152b0c441c72bb6d37db320bde82ba2f", // 0004_worker_cpu
+	5: "76d885e396bea965ad6aaf6e75cf2e63600f54647116e4a6b23e2aadf9fd9376", // 0005_clock_offset
 }
 
 func TestShippedMigrationsAreUnchanged(t *testing.T) {
