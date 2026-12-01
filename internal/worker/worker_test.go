@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -203,8 +204,11 @@ func TestPrepareAcksReadyWithSignalsUnmeasured(t *testing.T) {
 	if a.WorkerID != "w1" || a.RunID != "run-1" || a.CmdSeq != 1 {
 		t.Errorf("ack %+v does not identify the worker, run and command", a)
 	}
-	if a.ClockOffsetNS != nil || a.CapacityRPS != nil {
-		t.Errorf("ack reports clock offset %v / capacity %v, but neither is measured", a.ClockOffsetNS, a.CapacityRPS)
+	if a.CapacityRPS != nil || a.ClockStepNS != nil {
+		t.Errorf("ack reports capacity %v / clock step %v, but neither applies", a.CapacityRPS, a.ClockStepNS)
+	}
+	if !strings.Contains(string(raw), `"capacity_rps":null`) {
+		t.Errorf("ack %s: an unmeasured capacity must be explicit", raw)
 	}
 }
 

@@ -236,6 +236,7 @@ func TestIntegrationStaleFenceRejected(t *testing.T) {
 		"prepare ack":      s.RecordPrepareAck(ctx, "run-fence", old, transport.Ack{WorkerID: "w1", Status: transport.StatusReady}),
 		"stop ack":         s.RecordStopAck(ctx, "run-fence", old, transport.Ack{WorkerID: "w1", Status: transport.StatusStopped, FinalSeq: ptr(uint64(3))}),
 		"worker lost":      s.MarkWorkerLost(ctx, "run-fence", old, "w1", nil),
+		"clock offset":     s.RecordClockOffset(ctx, "run-fence", old, "w1", &ClockOffset{OffsetNS: 1, ErrNS: 1}, nil),
 		"finalize request": s.RequestFinalize(ctx, "run-fence", old),
 		"token zero":       s.AppendEvent(ctx, "run-fence", 0, Event{Kind: EventAck}),
 	}

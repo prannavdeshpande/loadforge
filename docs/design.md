@@ -1,6 +1,6 @@
 # LoadForge design
 
-Status: Phase 4 (control plane), worker CPU signal · Last updated: 2026-11-29
+Status: Phase 4 (control plane), worker CPU and clock offset signals · Last updated: 2026-12-01
 
 ## 1. Goals and non-goals
 
@@ -53,7 +53,7 @@ Postgres holds everything that has to be durable or auditable:
 |---|---|
 | `runs` | Run config, current state, `fence_token`, verdict, `finalize_requested`, `stop_requested_at` (migration 0002, §8.5) |
 | `run_events` | Append-only log of state transitions, commands (logged before they are sent, §3.3), acks, stop requests and recoveries |
-| `run_workers` | Workers joined to a run, their PREPARE ack data (clock offset, capacity) |
+| `run_workers` | Workers joined to a run, their PREPARE ack data (capacity) and their measured clock offset with its error bound (`clock_offset_err_ns`, migration 0005, §6.1) |
 | `run_seconds` | Per-second merged histogram and counts from the aggregator |
 | `run_snapshots` | Every ingested snapshot, keyed `(run_id, worker_id, seq)` so redelivery is stored once, with its CPU reading (migration 0004, §4.4) |
 | `snapshot_rejects` | Kafka messages that failed to decode or validate, keyed by `(topic, partition, offset)` |
@@ -64,7 +64,7 @@ Postgres holds everything that has to be durable or auditable:
 - **Migrations** live in `internal/store/migrations/NNNN_name.sql`, numbered without gaps, and are embedded in every binary. `store.Migrate` applies the pending ones under a Postgres advisory lock, each in its own transaction. It refuses to start if an applied migration's checksum no longer matches its file (`ErrMigrationEdited`) or if the database has a version the binary doesn't know (`ErrSchemaTooNew`). `TestShippedMigrationsAreUnchanged` pins every shipped checksum, so an edit fails in CI before it reaches a database.
 - **The schema enforces the verdict rule:** a run has a verdict exactly when it is `COMPLETED` or `ABORTED`, and an `ABORTED` run is always `INVALID`.
 - **`run_events` is append-only**; a trigger rejects `UPDATE` and `DELETE`.
-- **Unmeasured is `NULL`:** `run_workers.clock_offset_ns` and `capacity_rps` stay `NULL` when a worker reports nothing, and the verdict engine treats `NULL` as not VALID.
+- **Unmeasured is `NULL`:** `run_workers.clock_offset_ns` (with `clock_offset_err_ns`; the schema requires both or neither) and `capacity_rps` stay `NULL` when nothing was measured, and the verdict engine treats `NULL` as not VALID.
 
 Run state machine, stored in `runs.state` with every transition written to `run_events`:
 
@@ -109,7 +109,8 @@ A closed-loop generator waits for a response before sending the next request. Wh
 - **Recorded latency = completion time − `t_i`.** If the server stalls for 2s, requests queued behind the stall record up to about 2s of latency, which is correct.
 - **Dispatch lag** (`actual_send − t_i`) goes into its own HDR histogram. It measures the generator's own health, not the server's.
 - **In-flight cap:** every worker has a maximum concurrency. Once it's reached, new requests queue locally and their latency is still measured from `t_i`. If the local queue overflows, the request is counted as `generator_dropped` and that count feeds the verdict. It is never silently removed.
-- All timing uses the monotonic clock. Wall-clock time is used only for the `START` barrier and the snapshot interval labels.
+- All timing uses the monotonic clock. Wall-clock time is used only for the `START` barrier, the clock probes that measure it (§6.1), and the snapshot interval labels.
+- **The barrier is only as aligned as the workers' clocks.** Each worker turns `start_at` into its `t_0` on its own wall clock, so a worker whose clock runs 3ms ahead starts 3ms early. The spread of worker clock offsets is therefore how far apart the workers start, and it is a verdict signal (§5).
 
 ### 4.3 Per-second snapshots
 - Every second a worker swaps its active histogram for a fresh one (double buffering, no lock on the hot path) and publishes a snapshot.
@@ -186,11 +187,12 @@ How each signal is measured (`internal/health`):
 | `generator_dropped` ÷ intended | from `run_results` | nothing was released |
 | Snapshot completeness | received ÷ expected snapshots (§4.5) | nothing was expected |
 | Worker CPU p95 | `run_results.cpu_p95_pct`: the highest per-worker nearest-rank p95 of per-snapshot CPU percent (§4.3, §4.5) | no result; or a worker that released requests has a snapshot without a CPU reading or no stored snapshots; or nothing was released |
-| Clock offset spread | max − min of `run_workers.clock_offset_ns` | any worker's offset is `NULL` (**always, for now**: §6.1) |
+| Clock offset spread | max − min of `run_workers.clock_offset_ns`, banded with each worker's `clock_offset_err_ns` (below) | any member's offset is `NULL`: it answered no clock probe, or its START ack carried no `clock_step_ns`. A one-worker run has no spread: 0, VALID |
 | Worker lost mid-run | any `run_workers.lost` | never |
 | Fencing or protocol violation | `protocol_violation` events plus `snapshot_rejects` attributed to the run | never |
 
-- **Unmeasured is DEGRADED, never VALID**, and `verdict_detail.unmeasured` lists each one. With clock offset and dispatch window still unreported, **no run can be VALID yet**: that is the honest result until those signals are measured. Worker CPU is measured (snapshot version 3) and can by itself make a run DEGRADED or INVALID.
+- **Unmeasured is DEGRADED, never VALID**, and `verdict_detail.unmeasured` lists each one. With the dispatch window still unreported, **no run can be VALID yet**: that is the honest result until it is measured. Worker CPU (snapshot version 3) and clock offset spread (clock probes) are measured and can each make a run DEGRADED or INVALID.
+- **Clock spread is banded on what the measurements can show.** Each worker's true offset lies within `offset ± err`. The run is VALID on this signal only if the widest spread those intervals allow, `max(offset+err) − min(offset−err)`, is within the VALID bound; INVALID only if the narrowest, `max(offset−err) − min(offset+err)`, is beyond the DEGRADED bound; DEGRADED otherwise. A measurement too coarse to decide is never VALID and never INVALID. The reported value is the spread of the point estimates; `detail` gives both bounds.
 - With no `run_results` row, every snapshot-derived signal is unmeasured.
 - An `ABORTED` run is INVALID whatever its signals.
 - **A stream that ended early aborts the run.** If any member's stored final snapshot has reason `deadman` or `shutdown`, that worker stopped generating load before the run's end (for example on a one-way partition that dropped controller heartbeats but not the worker's). The controller then records the run ABORTED / INVALID instead of COMPLETED (`FinalReasons`, §8.4).
@@ -208,6 +210,7 @@ How each signal is measured (`internal/health`):
 | `lf.run.<run_id>.cmd` | controller → workers (request/reply) | PREPARE, START, RATE, STOP. Workers subscribe to `lf.run.*.cmd`. |
 | `lf.run.<run_id>.hb` | controller → workers (publish, every 1s) | Controller heartbeat that keeps workers running |
 | `lf.worker.<worker_id>.hb` | worker → controller (publish, every 1s) | Worker liveness: `{worker_id, run_id}`, with `run_id` empty when idle |
+| `lf.worker.<worker_id>.clock` | controller → one worker (request/reply) | Clock probe `{run_id, probe_seq}`, reply `{worker_id, run_id, probe_seq, recv_at, hold_ns}`. Not a control command: it changes nothing on the worker and needs no fence |
 
 Every command carries `{run_id, cmd_seq, fence_token, deadline}`. Every ack carries `{worker_id, run_id, cmd_seq, status, detail}`. Commands and acks are JSON (`internal/transport/cmd.go`).
 
@@ -225,19 +228,27 @@ Every command carries `{run_id, cmd_seq, fence_token, deadline}`. Every ack carr
   - Requests go directly to the target with no HTTP proxy, because the warm connections do.
 - **RATE** is not implemented yet. Workers NACK it with `detail=unsupported`, which aborts the run.
 - **There is no ABORT command.** The controller aborts by sending STOP and recording ABORTED itself. A worker that receives SIGTERM stops gracefully, with `reason=shutdown`.
-- **Clock offset** in the PREPARE ack is `null`, meaning unmeasured. The verdict engine must not count an unmeasured signal as VALID.
+- **Clock offset is measured by the controller with clock probes**, NTP-style, after every PREPARE ack and before READY (`internal/controlplane/clock.go`):
+  - It sends each member 8 probes, 20ms apart, each waiting up to 250ms. A worker answers only for a run it has prepared and not yet started, on its own subscription, so a probe never waits behind command handling. The reply carries the worker's wall clock at receipt (`recv_at`) and how long it held the probe on its monotonic clock (`hold_ns`).
+  - With the probe sent at controller wall time `sent` and answered `elapsed` later on the controller's monotonic clock: `rtt = elapsed − hold`, `offset = recv_at − sent − rtt/2` (worker minus controller). However the round trip splits between the two directions, the true offset lies within `offset ± ⌈rtt/2⌉`. Only `sent` and `recv_at` are wall-clock readings, so a clock step during a probe cannot distort it.
+  - The probe with the smallest `rtt` is kept, which bounds asymmetry best. A reply naming another worker, run or `probe_seq` (a late reply) is discarded.
+  - **Clock steps before START.** The worker remembers the first probe it answered on both clocks; its `armed` ack carries `clock_step_ns`, how far its wall clock moved against its monotonic clock since then. The controller adds `|clock_step_ns|` to that worker's error bound, so a step between the probes and the barrier widens the bound instead of going unnoticed.
+  - Once START is acked, the controller stores each member's `clock_offset_ns` and `clock_offset_err_ns` (`RecordClockOffset`, fenced) and a `clock_offset` event with the probes sent and answered, the chosen `rtt`, and the step. A worker that answered no probe, or whose START ack carried no step, is stored `NULL` (unmeasured) with the reason; the run is not aborted, because a failed measurement is not a failed command.
+  - Controller and workers are upgraded together. A mixed pair still fails safe: a worker from before clock probes does not answer (unmeasured), and a controller from before them sends none (unmeasured). The PREPARE ack no longer has a `clock_offset_ns` field.
 - **Capacity** in the PREPARE ack is the worker's calibrated capacity when it was started with `-profile` (§9), and `null` (unmeasured) otherwise. A calibrated worker NACKs a PREPARE whose per-worker rate exceeds it, exactly as it NACKs one above its rate cap.
 
 ### 6.2 Barrier sequence
 ```
 controller                                   workers (all N)
-    │── PREPARE(config, fence) ──────────────▶│ load config, warm connections,
-    │                                         │ measure clock offset
-    │◀── ACK(ready, clock_offset, capacity) ──│
+    │── PREPARE(config, fence) ──────────────▶│ load config, warm connections
+    │◀── ACK(ready, capacity) ────────────────│
     │   all N acks before deadline? else ABORT
+    │── CLOCK PROBE × 8 (per worker) ────────▶│ reply recv_at, hold_ns
+    │◀── reply ───────────────────────────────│
     │   state: READY
     │── START(start_at = now + 2s) ──────────▶│ arm the timer for start_at
-    │◀── ACK(armed) ──────────────────────────│
+    │◀── ACK(armed, clock_step_ns) ───────────│
+    │   store clock offsets ± error bounds
     │   all N acks before start_at − 500ms? else STOP + ABORT
     │   state: RUNNING              at start_at: t_0 = start_at, dispatching begins
     │── RATE(rate, effective_at) ────────────▶│ restart the schedule at effective_at
@@ -265,7 +276,8 @@ controller                                   workers (all N)
 ## 7. Open questions
 - **Recovering a run that only needed its verdict.** A run found orphaned in STOPPING with every `final_seq` recorded is aborted (§8.6), although its data may be complete. Resuming finalization and computing the real verdict is possible but would need every recorded ack re-checked; deferred.
 - ~~Exactly-once versus at-least-once snapshot ingestion~~: resolved, at-least-once with deduplication in Postgres (§4.4).
-- Clock-sync requirement for workers (chrony on the host versus measuring the offset at PREPARE).
+- ~~Clock-sync requirement for workers~~: resolved, the controller measures each worker's offset with clock probes after PREPARE and the spread is a verdict signal (§5, §6.1). Running chrony (or another NTP client) on worker hosts is still recommended: it is what keeps the spread small, and the probes only report it.
+- **Clock drift during a run.** Offsets are measured before START and widened by any step up to START. A clock that steps or slews after START no longer affects `t_0`, which is fixed on the monotonic clock then, but it does skew the snapshot interval labels. Those are labels only (§4.2); nothing measures them yet.
 - Whether DEGRADED thresholds should come from each host's calibration profile. Profiles now exist (§9), and workers report CPU as the same quantity calibration measures (§4.3), but the CPU bounds are still the fixed defaults (70% / 85%, or per-run overrides); no threshold reads a profile yet.
 - ~~Worker CPU p95 is unmeasured~~: resolved, per-snapshot CPU in snapshot version 3 (§4.3, §4.5).
 - **Achieved ÷ target rate needs a dispatch window.** Σ`interval_ns` includes the drain after the last release, so a target that stalls at the end would read as a generator falling short. And because the engine never skips a request, Σintended always matches the schedule's count for the window that was dispatched, so the ratio as specified can only detect a dispatcher cut off early. Until this is decided, the signal is unmeasured (DEGRADED). One option is for each snapshot to carry the part of its interval during which the dispatcher was scheduling.
@@ -277,7 +289,7 @@ controller                                   workers (all N)
 ### 8.1 Run driver
 1. **Create** (`POST /runs`): validate the shape (400), the safety limits (422), and that every listed worker sent a heartbeat within 5s naming no run (409). Then draw a fence token, take the lease, and only then insert the PENDING run, so a run never exists without a lease holder. Renewals start at once.
 2. **PREPARING:** heartbeats start (workers arm their dead-man's switch on PREPARE), then PREPARE `cmd_seq=1`. Each ack is recorded as it arrives (`RecordPrepareAck`). Any NACK, an ack with another status (a protocol violation), or a missed deadline aborts.
-3. **READY**, then START `cmd_seq=2` with the barrier (§6.2). All armed: **RUNNING**.
+3. **Clock probes** to every member (§6.1); a stop request meanwhile aborts, as during PREPARE. Then **READY**, and START `cmd_seq=2` with the barrier (§6.2). All armed: **RUNNING**, and each member's clock offset is recorded with its START clock step.
 4. Wait on the monotonic clock until `t_0 + duration`, or a stop request.
 5. **STOPPING:** STOP with the next `cmd_seq`. Each `stopped` ack's `final_seq` is recorded once (`RecordStopAck`; a contradiction is a protocol violation and the run continues to its now-INVALID verdict). A NACK or a missed deadline aborts. Heartbeats stop once every worker has acked.
 6. **Finalization and verdict** (§8.4), then **COMPLETED** in one fenced write, and the lease is released.

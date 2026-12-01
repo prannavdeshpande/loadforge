@@ -38,8 +38,13 @@ type Config struct {
 	LivenessCheck time.Duration
 
 	PrepareTimeout time.Duration // all PREPARE acks
-	StartLead      time.Duration // start_at = now + StartLead
-	StartAckMargin time.Duration // START acks are due by start_at − StartAckMargin
+	// Clock probes sent to each worker after PREPARE (design.md §6.1):
+	// how many, how far apart, and how long to wait for each reply.
+	ClockProbes        int
+	ClockProbeInterval time.Duration
+	ClockProbeTimeout  time.Duration
+	StartLead          time.Duration // start_at = now + StartLead
+	StartAckMargin     time.Duration // START acks are due by start_at − StartAckMargin
 	// FinalSnapshotTimeout is the workers' budget for delivering the final
 	// snapshot before acking STOP (worker.Config.FinalTimeout).
 	FinalSnapshotTimeout time.Duration
@@ -87,6 +92,9 @@ func DefaultConfig() Config {
 		WorkerSilence:        safety.DeadManTimeout,
 		LivenessCheck:        250 * time.Millisecond,
 		PrepareTimeout:       10 * time.Second,
+		ClockProbes:          8,
+		ClockProbeInterval:   20 * time.Millisecond,
+		ClockProbeTimeout:    250 * time.Millisecond,
 		StartLead:            2 * time.Second,
 		StartAckMargin:       500 * time.Millisecond,
 		FinalSnapshotTimeout: 30 * time.Second,
@@ -123,10 +131,14 @@ func (c Config) Validate() error {
 		"StartAckMargin": c.StartAckMargin, "FinalSnapshotTimeout": c.FinalSnapshotTimeout, "StopMargin": c.StopMargin,
 		"RetryInterval": c.RetryInterval, "MaxRetryInterval": c.MaxRetryInterval, "FinalizeWait": c.FinalizeWait,
 		"FinalizePoll": c.FinalizePoll, "StopPoll": c.StopPoll, "OrphanSweep": c.OrphanSweep, "StoreTimeout": c.StoreTimeout,
+		"ClockProbeInterval": c.ClockProbeInterval, "ClockProbeTimeout": c.ClockProbeTimeout,
 	} {
 		if d <= 0 {
 			return fmt.Errorf("controlplane: %s must be positive", name)
 		}
+	}
+	if c.ClockProbes < 1 {
+		return errors.New("controlplane: ClockProbes must be at least 1")
 	}
 	g := c.HeartbeatGate()
 	switch {

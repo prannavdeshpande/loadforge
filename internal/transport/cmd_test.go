@@ -85,9 +85,46 @@ func TestPrepareAckReportsUnmeasuredAsNull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"clock_offset_ns":null`, `"capacity_rps":null`} {
-		if !strings.Contains(string(b), field) {
-			t.Errorf("ack %s lacks %s: an unmeasured signal must be explicit", b, field)
+	if !strings.Contains(string(b), `"capacity_rps":null`) {
+		t.Errorf("ack %s lacks capacity_rps: an unmeasured signal must be explicit", b)
+	}
+	// The clock offset is measured by probes, not reported in the ack.
+	if strings.Contains(string(b), "clock_") {
+		t.Errorf("ack %s carries a clock field", b)
+	}
+}
+
+func TestClockProbeAndReply(t *testing.T) {
+	p := ClockProbe{RunID: "run-1", ProbeSeq: 3}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, bad := range map[string]ClockProbe{"no seq": {RunID: "run-1"}, "bad run": {RunID: "a.b", ProbeSeq: 1}} {
+		if bad.Validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	at := time.Date(2026, 12, 1, 9, 0, 0, 123456789, time.UTC)
+	good := ClockReply{WorkerID: "w1", RunID: "run-1", ProbeSeq: 3, RecvAt: at, HoldNS: 1500}
+	b, err := json.Marshal(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got ClockReply
+	if err := json.Unmarshal(b, &got); err != nil || !got.RecvAt.Equal(at) || got.Answers("w1", p) != nil {
+		t.Fatalf("round trip %+v, %v: nanoseconds must survive", got, err)
+	}
+	for name, mut := range map[string]func(*ClockReply){
+		"other worker":  func(r *ClockReply) { r.WorkerID = "w2" },
+		"other run":     func(r *ClockReply) { r.RunID = "run-2" },
+		"earlier probe": func(r *ClockReply) { r.ProbeSeq = 2 },
+		"no recv_at":    func(r *ClockReply) { r.RecvAt = time.Time{} },
+		"negative hold": func(r *ClockReply) { r.HoldNS = -1 },
+	} {
+		r := good
+		mut(&r)
+		if r.Answers("w1", p) == nil {
+			t.Errorf("%s: accepted", name)
 		}
 	}
 }
@@ -97,6 +134,7 @@ func TestSubjects(t *testing.T) {
 		CmdSubject("r1"):             "lf.run.r1.cmd",
 		RunHeartbeatSubject("r1"):    "lf.run.r1.hb",
 		WorkerHeartbeatSubject("w1"): "lf.worker.w1.hb",
+		ClockSubject("w1"):           "lf.worker.w1.clock",
 	} {
 		if got != want {
 			t.Errorf("subject %q, want %q", got, want)

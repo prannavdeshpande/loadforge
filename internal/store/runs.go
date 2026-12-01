@@ -25,6 +25,10 @@ const (
 	EventWorkerLost        = "worker_lost"
 	EventFinalizeRequested = "finalize_requested"
 	EventProtocolViolation = "protocol_violation" // feeds the INVALID verdict signal
+	// EventClockOffset records a worker's clock measurement: the probes,
+	// the chosen round trip and the START clock step, or why it is
+	// unmeasured (design.md §6.1).
+	EventClockOffset = "clock_offset"
 	// EventCommand is logged, fenced, before a command is sent, so the
 	// highest cmd_seq used for a run survives a change of controller
 	// (design.md §3.3).
@@ -66,11 +70,14 @@ type RunWorker struct {
 	WorkerID      string
 	PrepareStatus transport.AckStatus // empty until the PREPARE ack
 	PrepareDetail string
-	ClockOffsetNS *int64   // nil = unmeasured
-	CapacityRPS   *float64 // nil = unmeasured
-	FinalSeq      *uint64  // nil until the STOP ack reports it
-	StopDetail    string
-	Lost          bool
+	// ClockOffsetNS is the worker's wall clock minus the controller's, and
+	// ClockOffsetErrNS the bound on its error. Both nil = unmeasured.
+	ClockOffsetNS    *int64
+	ClockOffsetErrNS *int64
+	CapacityRPS      *float64 // nil = unmeasured
+	FinalSeq         *uint64  // nil until the STOP ack reports it
+	StopDetail       string
+	Lost             bool
 }
 
 // Event is a run_events row to append.
@@ -226,11 +233,36 @@ func (s *Store) RecordPrepareAck(ctx context.Context, runID string, fenceToken u
 	}
 	return s.guarded(ctx, runID, fenceToken, func(tx pgx.Tx, _ string) error {
 		if err := updateWorker(ctx, tx, runID, a.WorkerID,
-			`prepare_status = $3, prepare_detail = $4, clock_offset_ns = $5, capacity_rps = $6`,
-			string(a.Status), a.Detail, a.ClockOffsetNS, a.CapacityRPS); err != nil {
+			`prepare_status = $3, prepare_detail = $4, capacity_rps = $5`,
+			string(a.Status), a.Detail, a.CapacityRPS); err != nil {
 			return err
 		}
 		return appendEvent(ctx, tx, runID, fenceToken, ackEvent(EventPrepareAck, a), "", "")
+	})
+}
+
+// ClockOffset is a worker's measured clock offset: its wall clock minus
+// the controller's lies within OffsetNS ± ErrNS.
+type ClockOffset struct {
+	OffsetNS int64
+	ErrNS    int64
+}
+
+// RecordClockOffset stores a worker's clock offset, or NULL (unmeasured)
+// when off is nil, and logs detail as a clock_offset event.
+func (s *Store) RecordClockOffset(ctx context.Context, runID string, fenceToken uint64, workerID string, off *ClockOffset, detail json.RawMessage) error {
+	var offset, errNS *int64
+	if off != nil {
+		if off.ErrNS < 0 {
+			return fmt.Errorf("store: worker %s clock offset error bound %d is negative", workerID, off.ErrNS)
+		}
+		offset, errNS = &off.OffsetNS, &off.ErrNS
+	}
+	return s.guarded(ctx, runID, fenceToken, func(tx pgx.Tx, _ string) error {
+		if err := updateWorker(ctx, tx, runID, workerID, `clock_offset_ns = $3, clock_offset_err_ns = $4`, offset, errNS); err != nil {
+			return err
+		}
+		return appendEvent(ctx, tx, runID, fenceToken, Event{Kind: EventClockOffset, WorkerID: workerID, Detail: detail}, "", "")
 	})
 }
 
@@ -346,7 +378,7 @@ func (s *Store) FinalReasons(ctx context.Context, runID string) (map[string]tran
 // RunWorkers lists a run's members, ordered by worker ID.
 func (s *Store) RunWorkers(ctx context.Context, runID string) ([]RunWorker, error) {
 	rows, err := s.pool.Query(ctx, `SELECT worker_id, coalesce(prepare_status, ''), coalesce(prepare_detail, ''),
-			clock_offset_ns, capacity_rps, final_seq, coalesce(stop_detail, ''), lost
+			clock_offset_ns, clock_offset_err_ns, capacity_rps, final_seq, coalesce(stop_detail, ''), lost
 		FROM run_workers WHERE run_id = $1 ORDER BY worker_id`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("store: run workers: %w", err)
@@ -358,7 +390,7 @@ func (s *Store) RunWorkers(ctx context.Context, runID string) ([]RunWorker, erro
 			w      RunWorker
 			status string
 		)
-		if err := rows.Scan(&w.WorkerID, &status, &w.PrepareDetail, &w.ClockOffsetNS, &w.CapacityRPS,
+		if err := rows.Scan(&w.WorkerID, &status, &w.PrepareDetail, &w.ClockOffsetNS, &w.ClockOffsetErrNS, &w.CapacityRPS,
 			&w.FinalSeq, &w.StopDetail, &w.Lost); err != nil {
 			return nil, err
 		}

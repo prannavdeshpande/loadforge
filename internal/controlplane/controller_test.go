@@ -49,6 +49,8 @@ func TestConfigRejectsBrokenInvariants(t *testing.T) {
 		"sweep slower than TTL":      func(c *Config) { c.OrphanSweep = 2 * c.LeaseTTL },
 		"retry backoff below retry":  func(c *Config) { c.MaxRetryInterval = c.RetryInterval / 2 },
 		"zero prepare timeout":       func(c *Config) { c.PrepareTimeout = 0 },
+		"no clock probes":            func(c *Config) { c.ClockProbes = 0 },
+		"zero clock probe timeout":   func(c *Config) { c.ClockProbeTimeout = 0 },
 		"negative finalize interval": func(c *Config) { c.FinalizePoll = -time.Second },
 	} {
 		c := DefaultConfig()
@@ -91,10 +93,20 @@ func TestHappyPathCompletesWithVerdict(t *testing.T) {
 		}
 	}
 
+	// Every worker shares this host's clock, so each true offset is 0 and
+	// must lie within the measured offset ± its error bound.
+	for wid, w := range h.workerRows(id) {
+		if w.ClockOffsetNS == nil || w.ClockOffsetErrNS == nil {
+			t.Errorf("worker %s: clock offset unmeasured", wid)
+		} else if o, e := *w.ClockOffsetNS, *w.ClockOffsetErrNS; o-e > 0 || o+e < 0 {
+			t.Errorf("worker %s: offset %dns ± %dns excludes the true offset 0", wid, o, e)
+		}
+	}
+
 	// The verdict is the health engine's on the stored inputs, and it is
-	// never VALID while clock offset and dispatch window are unreported. The
-	// fake aggregator does not compute worker CPU p95, so CPU is unmeasured
-	// here too; the real aggregator's is covered by the integration tests
+	// never VALID while the dispatch window is unreported. The fake
+	// aggregator does not compute worker CPU p95, so CPU is unmeasured here
+	// too; the real aggregator's is covered by the integration tests
 	// (TestIntegrationWorkerCPUVerdict), where the CPU source is controlled.
 	in, th, _ := h.st.VerdictInputs(context.Background(), id)
 	res, err := health.Evaluate(in, th)
@@ -104,10 +116,8 @@ func TestHappyPathCompletesWithVerdict(t *testing.T) {
 	if run.Verdict != res.Verdict || run.Verdict == health.Valid {
 		t.Errorf("verdict %s, health engine says %s", run.Verdict, res.Verdict)
 	}
-	for _, s := range []string{health.SignalCPU, health.SignalClockSpread, health.SignalAchievedRate} {
-		if !slices.Contains(res.Unmeasured, s) {
-			t.Errorf("%s not listed as unmeasured: %v", s, res.Unmeasured)
-		}
+	if !slices.Equal(res.Unmeasured, []string{health.SignalAchievedRate, health.SignalCPU}) {
+		t.Errorf("unmeasured %v, want only achieved_rate and worker_cpu_p95", res.Unmeasured)
 	}
 	if res.Verdict == health.Invalid && !slices.Equal(res.Invalid, []string{health.SignalLagP99}) {
 		t.Errorf("INVALID for something other than a loaded test machine's dispatch lag: %v", res.Invalid)

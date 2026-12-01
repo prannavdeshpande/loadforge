@@ -41,6 +41,14 @@ type Config struct {
 	// CPU reads process CPU time for snapshots; nil means procstat.Now.
 	// Tests inject a fake to report a chosen CPU percent.
 	CPU procstat.Source
+
+	// Now is this worker's wall clock, read when answering a clock probe
+	// and when turning START's start_at into t0; nil means time.Now. Tests
+	// inject a skewed clock, which then really shifts the worker's start.
+	Now func() time.Time
+	// NoClockProbes leaves clock probes unanswered, as a worker from before
+	// clock probes would; for tests.
+	NoClockProbes bool
 }
 
 func (c *Config) setDefaults() {
@@ -56,6 +64,9 @@ func (c *Config) setDefaults() {
 	set(&c.FinalTimeout, 30*time.Second)
 	if c.SnapshotBuffer == 0 {
 		c.SnapshotBuffer = 60
+	}
+	if c.Now == nil {
+		c.Now = time.Now
 	}
 }
 
@@ -86,6 +97,10 @@ type run struct {
 	warm    *warmPool
 	deadman *safety.DeadMan
 	hbSub   *nats.Subscription
+
+	// The first clock probe answered for this run, on both clocks, so the
+	// START ack can report any wall-clock step since then.
+	probeWall, probeMono time.Time
 
 	waiters  []waiter // STOPs to answer once done
 	finalSeq uint64
@@ -120,6 +135,7 @@ type Worker struct {
 	closing bool
 
 	cmdSub    *nats.Subscription
+	clockSub  *nats.Subscription // nil with NoClockProbes
 	hbStop    chan struct{}
 	hbDone    chan struct{}
 	closeOnce sync.Once
@@ -152,6 +168,15 @@ func New(cfg Config, nc *nats.Conn, pub Publisher) (*Worker, error) {
 		return nil, fmt.Errorf("worker: subscribe to commands: %w", err)
 	}
 	w.cmdSub = sub
+	if !cfg.NoClockProbes {
+		// Its own subscription, so a probe is never queued behind a
+		// command's warm-up.
+		if w.clockSub, err = nc.Subscribe(transport.ClockSubject(cfg.ID), w.handleClock); err != nil {
+			_ = sub.Unsubscribe()
+			cancel()
+			return nil, fmt.Errorf("worker: subscribe to clock probes: %w", err)
+		}
+	}
 	go w.heartbeat()
 	return w, nil
 }
@@ -186,6 +211,9 @@ func (w *Worker) close(ctx context.Context) error {
 	}
 	w.cancel()
 	err = errors.Join(err, w.cmdSub.Unsubscribe())
+	if w.clockSub != nil {
+		err = errors.Join(err, w.clockSub.Unsubscribe())
+	}
 	close(w.hbStop)
 	<-w.hbDone
 	return err
@@ -403,15 +431,57 @@ func (w *Worker) start(msg *nats.Msg, r *run, c *transport.Command) {
 	}
 	// The barrier is the only wall-clock input: turn it into a monotonic
 	// t0 once, on receipt.
-	d := time.Until(c.Start.StartAt)
+	mono := time.Now()
+	wall := w.cfg.Now().Round(0) // wall clock only: Round(0) drops any monotonic reading
+	d := c.Start.StartAt.Sub(wall)
 	if d <= 0 {
 		w.reply(msg, r, c, w.nack(c, fmt.Sprintf("start_at passed %v ago", -d)))
 		return
 	}
-	t0 := time.Now().Add(d)
+	t0 := mono.Add(d)
 	r.phase = phaseRunning
 	go w.execute(r, t0)
-	w.reply(msg, r, c, w.ack(c, transport.StatusArmed))
+	armed := w.ack(c, transport.StatusArmed)
+	if !r.probeMono.IsZero() {
+		// How far the wall clock moved against the monotonic clock since
+		// the first probe: the controller widens this worker's offset
+		// error bound by it (design.md §6.1).
+		step := int64(wall.Sub(r.probeWall) - mono.Sub(r.probeMono))
+		armed.ClockStepNS = &step
+	}
+	w.reply(msg, r, c, armed)
+}
+
+// handleClock answers a clock probe for a prepared run with this worker's
+// wall clock at receipt and how long it held the probe. Like a command for
+// a run it is not in, a probe for any other run gets no reply.
+func (w *Worker) handleClock(msg *nats.Msg) {
+	mono := time.Now()
+	wall := w.cfg.Now().Round(0)
+	var p transport.ClockProbe
+	if err := json.Unmarshal(msg.Data, &p); err != nil || p.Validate() != nil {
+		log.Printf("worker %s: bad clock probe ignored: %s", w.cfg.ID, msg.Data)
+		return
+	}
+	w.mu.Lock()
+	r := w.runs[p.RunID]
+	ok := r != nil && r.phase == phasePrepared
+	if ok && r.probeMono.IsZero() {
+		r.probeWall, r.probeMono = wall, mono
+	}
+	w.mu.Unlock()
+	if !ok || msg.Reply == "" {
+		return
+	}
+	rep := transport.ClockReply{WorkerID: w.cfg.ID, RunID: p.RunID, ProbeSeq: p.ProbeSeq, RecvAt: wall}
+	rep.HoldNS = int64(time.Since(mono)) // anything after this counts in the round trip, widening the bound
+	b, err := json.Marshal(rep)
+	if err != nil {
+		return
+	}
+	if err := msg.Respond(b); err != nil {
+		log.Printf("worker %s: run %s: clock reply: %v", w.cfg.ID, p.RunID, err)
+	}
 }
 
 func (w *Worker) stop(msg *nats.Msg, r *run, c *transport.Command) {

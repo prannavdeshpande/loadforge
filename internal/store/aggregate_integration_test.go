@@ -184,16 +184,22 @@ func TestIntegrationVerdictInputs(t *testing.T) {
 	s := testStore(t)
 	tok := newRun(t, s, "vin", "w1", "w2") // config {"rate":100}
 	move(t, s, "vin", tok, runstate.Pending, runstate.Preparing)
-	off := int64(250_000)
+	off, offErr := int64(250_000), int64(40_000)
 	for _, a := range []transport.Ack{
-		{WorkerID: "w1", RunID: "vin", CmdSeq: 1, Status: transport.StatusReady, ClockOffsetNS: &off},
-		{WorkerID: "w2", RunID: "vin", CmdSeq: 1, Status: transport.StatusReady}, // unmeasured
+		{WorkerID: "w1", RunID: "vin", CmdSeq: 1, Status: transport.StatusReady},
+		{WorkerID: "w2", RunID: "vin", CmdSeq: 1, Status: transport.StatusReady},
 	} {
 		if err := s.RecordPrepareAck(ctx, "vin", tok, a); err != nil {
 			t.Fatal(err)
 		}
 	}
 	move(t, s, "vin", tok, runstate.Preparing, runstate.Ready, runstate.Running)
+	if err := s.RecordClockOffset(ctx, "vin", tok, "w1", &ClockOffset{OffsetNS: off, ErrNS: offErr}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordClockOffset(ctx, "vin", tok, "w2", nil, nil); err != nil { // unmeasured
+		t.Fatal(err)
+	}
 
 	in, th, err := s.VerdictInputs(ctx, "vin")
 	if err != nil {
@@ -201,6 +207,7 @@ func TestIntegrationVerdictInputs(t *testing.T) {
 	}
 	if th != health.DefaultThresholds() || in.Workers != 2 || in.TargetRatePerWorker != 100 || in.HasResult || in.Aborted ||
 		len(in.ClockOffsetsNS) != 2 || *in.ClockOffsetsNS[0] != off || in.ClockOffsetsNS[1] != nil ||
+		len(in.ClockOffsetErrsNS) != 2 || *in.ClockOffsetErrsNS[0] != offErr || in.ClockOffsetErrsNS[1] != nil ||
 		in.CPUP95Percent != nil || in.DispatchWindowNS != nil || in.ProtocolViolations != 0 {
 		t.Fatalf("inputs before the result: %+v", in)
 	}

@@ -78,14 +78,17 @@ type RunView struct {
 
 // WorkerView is a run member.
 type WorkerView struct {
-	WorkerID      string   `json:"worker_id"`
-	PrepareStatus string   `json:"prepare_status,omitempty"`
-	PrepareDetail string   `json:"prepare_detail,omitempty"`
-	ClockOffsetNS *int64   `json:"clock_offset_ns"`
-	CapacityRPS   *float64 `json:"capacity_rps"`
-	FinalSeq      *uint64  `json:"final_seq"`
-	StopDetail    string   `json:"stop_detail,omitempty"`
-	Lost          bool     `json:"lost"`
+	WorkerID      string `json:"worker_id"`
+	PrepareStatus string `json:"prepare_status,omitempty"`
+	PrepareDetail string `json:"prepare_detail,omitempty"`
+	// ClockOffsetNS ± ClockOffsetErrNS bounds the worker's wall clock minus
+	// the controller's; both null when unmeasured.
+	ClockOffsetNS    *int64   `json:"clock_offset_ns"`
+	ClockOffsetErrNS *int64   `json:"clock_offset_err_ns"`
+	CapacityRPS      *float64 `json:"capacity_rps"`
+	FinalSeq         *uint64  `json:"final_seq"`
+	StopDetail       string   `json:"stop_detail,omitempty"`
+	Lost             bool     `json:"lost"`
 }
 
 // EventView is a run_events row.
@@ -148,7 +151,7 @@ func (c *Controller) View(ctx context.Context, id string) (RunView, error) {
 	}
 	for _, w := range workers {
 		v.Workers = append(v.Workers, WorkerView{WorkerID: w.WorkerID, PrepareStatus: string(w.PrepareStatus), PrepareDetail: w.PrepareDetail,
-			ClockOffsetNS: w.ClockOffsetNS, CapacityRPS: w.CapacityRPS, FinalSeq: w.FinalSeq, StopDetail: w.StopDetail, Lost: w.Lost})
+			ClockOffsetNS: w.ClockOffsetNS, ClockOffsetErrNS: w.ClockOffsetErrNS, CapacityRPS: w.CapacityRPS, FinalSeq: w.FinalSeq, StopDetail: w.StopDetail, Lost: w.Lost})
 	}
 	events, err := c.st.Events(ctx, id)
 	if err != nil {

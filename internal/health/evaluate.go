@@ -41,8 +41,14 @@ type Inputs struct {
 
 	ExpectedSnapshots, ReceivedSnapshots int64
 
-	CPUP95Percent  *float64 // highest per-worker p95 (run_results.cpu_p95_pct); nil = unmeasured
-	ClockOffsetsNS []*int64 // one per worker; any nil makes the spread unmeasured
+	CPUP95Percent *float64 // highest per-worker p95 (run_results.cpu_p95_pct); nil = unmeasured
+
+	// ClockOffsetsNS is each worker's wall clock minus the controller's,
+	// measured by clock probes, and ClockOffsetErrsNS the bound on each
+	// estimate's error: the true offset is within offset ± err. One of
+	// each per worker; any nil makes the spread unmeasured (design.md §5).
+	ClockOffsetsNS    []*int64
+	ClockOffsetErrsNS []*int64
 
 	LostWorkers        []string
 	ProtocolViolations int64 // protocol_violation events plus rejected snapshots
@@ -217,26 +223,50 @@ func Evaluate(in Inputs, t Thresholds) (Result, error) {
 	return r, nil
 }
 
+// clockSpread bands the spread of worker clock offsets (max − min) using
+// each estimate's error bound: VALID only if the largest spread the
+// measurements allow is within the VALID bound, INVALID only if the
+// smallest spread they allow is beyond the DEGRADED bound, DEGRADED
+// otherwise. A measurement too coarse to tell is therefore DEGRADED, never
+// VALID and never INVALID. The value reported is the spread of the point
+// estimates. One worker has no spread.
 func clockSpread(in Inputs, t Thresholds) Signal {
-	if len(in.ClockOffsetsNS) == 0 || len(in.ClockOffsetsNS) != in.Workers {
-		return Signal{Name: SignalClockSpread, Unmeasured: true,
-			Detail: fmt.Sprintf("%d offsets for %d workers", len(in.ClockOffsetsNS), in.Workers)}
+	if in.Workers == 1 {
+		var zero float64
+		return Signal{Name: SignalClockSpread, Value: &zero, Unit: "ns", Verdict: Valid, Detail: "one worker: no spread"}
 	}
-	var lo, hi int64
-	for i, o := range in.ClockOffsetsNS {
-		if o == nil {
-			return Signal{Name: SignalClockSpread, Unmeasured: true, Detail: "a worker did not measure its clock offset"}
+	n := in.Workers
+	if n == 0 || len(in.ClockOffsetsNS) != n || len(in.ClockOffsetErrsNS) != n {
+		return Signal{Name: SignalClockSpread, Unmeasured: true,
+			Detail: fmt.Sprintf("%d offsets and %d error bounds for %d workers", len(in.ClockOffsetsNS), len(in.ClockOffsetErrsNS), n)}
+	}
+	var lo, hi, loDown, hiUp, loUp, hiDown int64
+	for i := range n {
+		o, e := in.ClockOffsetsNS[i], in.ClockOffsetErrsNS[i]
+		if o == nil || e == nil || *e < 0 {
+			return Signal{Name: SignalClockSpread, Unmeasured: true, Detail: "a worker's clock offset was not measured"}
 		}
-		if i == 0 || *o < lo {
-			lo = *o
+		down, up := *o-*e, *o+*e
+		if i == 0 {
+			lo, hi, loDown, hiUp, loUp, hiDown = *o, *o, down, up, up, down
+			continue
 		}
-		if i == 0 || *o > hi {
-			hi = *o
-		}
+		lo, hi = min(lo, *o), max(hi, *o)
+		loDown, hiUp = min(loDown, down), max(hiUp, up)
+		loUp, hiDown = min(loUp, up), max(hiDown, down)
+	}
+	worst := hiUp - loDown
+	best := max(0, hiDown-loUp)
+	v := Degraded
+	switch {
+	case worst <= t.ClockSpreadValidNS:
+		v = Valid
+	case best > t.ClockSpreadDegradedNS:
+		v = Invalid
 	}
 	spread := float64(hi - lo)
-	return Signal{Name: SignalClockSpread, Value: &spread, Unit: "ns",
-		Verdict: lowerIsBetter(spread, float64(t.ClockSpreadValidNS), float64(t.ClockSpreadDegradedNS))}
+	return Signal{Name: SignalClockSpread, Value: &spread, Unit: "ns", Verdict: v,
+		Detail: fmt.Sprintf("between %d and %d ns given each worker's error bound", best, worst)}
 }
 
 func lowerIsBetter(v, valid, degraded float64) Verdict {

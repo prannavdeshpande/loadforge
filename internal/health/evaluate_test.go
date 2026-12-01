@@ -25,8 +25,9 @@ func healthy() Inputs {
 		LagP99US: i64(400),
 		Intended: 2000, TargetRatePerWorker: 100, DispatchWindowNS: i64(2 * 10e9),
 		ExpectedSnapshots: 22, ReceivedSnapshots: 22,
-		CPUP95Percent:  f64(40),
-		ClockOffsetsNS: offsets(-200_000, 300_000),
+		CPUP95Percent:     f64(40),
+		ClockOffsetsNS:    offsets(-200_000, 300_000),
+		ClockOffsetErrsNS: offsets(0, 0), // exact, so the band edges below are the thresholds
 	}
 }
 
@@ -139,6 +140,9 @@ func TestUnmeasuredSignalsAreDegraded(t *testing.T) {
 		{"one clock offset missing", SignalClockSpread, func(in *Inputs) { in.ClockOffsetsNS[1] = nil }},
 		{"no clock offsets", SignalClockSpread, func(in *Inputs) { in.ClockOffsetsNS = nil }},
 		{"fewer offsets than workers", SignalClockSpread, func(in *Inputs) { in.ClockOffsetsNS = offsets(0) }},
+		{"one error bound missing", SignalClockSpread, func(in *Inputs) { in.ClockOffsetErrsNS[0] = nil }},
+		{"no error bounds", SignalClockSpread, func(in *Inputs) { in.ClockOffsetErrsNS = nil }},
+		{"negative error bound", SignalClockSpread, func(in *Inputs) { in.ClockOffsetErrsNS[0] = i64(-1) }},
 		{"no dispatch window", SignalAchievedRate, func(in *Inputs) { in.DispatchWindowNS = nil }},
 		{"zero dispatch window", SignalAchievedRate, func(in *Inputs) { in.DispatchWindowNS = i64(0) }},
 		{"no target rate", SignalAchievedRate, func(in *Inputs) { in.TargetRatePerWorker = 0 }},
@@ -284,5 +288,44 @@ func TestWorst(t *testing.T) {
 		if got := Worst(c[0], c[1]); got != c[2] {
 			t.Errorf("Worst(%s, %s) = %s, want %s", c[0], c[1], got, c[2])
 		}
+	}
+}
+
+// The clock spread is banded on what the measurements can show: VALID only
+// if even the widest spread their error bounds allow is within 1ms,
+// INVALID only if even the narrowest is beyond 5ms (design.md §5).
+func TestClockSpreadUsesErrorBounds(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		offs, errs []*int64
+		want       Verdict
+		value      float64
+	}{
+		{"close and precise", offsets(0, 600_000), offsets(100_000, 100_000), Valid, 600_000},
+		{"worst case exactly 1ms", offsets(0, 600_000), offsets(200_000, 200_000), Valid, 600_000},
+		{"close but too coarse to show it", offsets(0, 600_000), offsets(200_001, 200_000), Degraded, 600_000},
+		{"point under 1ms, one coarse worker", offsets(0, 0, 0), offsets(0, 0, 2_000_000), Degraded, 0},
+		{"far apart, precise", offsets(-3_000_000, 3_000_000), offsets(100_000, 100_000), Invalid, 6_000_000},
+		{"best case exactly 5ms", offsets(0, 6_000_000), offsets(500_000, 500_000), Degraded, 6_000_000},
+		{"far apart but could be 5ms", offsets(0, 6_000_000), offsets(500_000, 500_001), Degraded, 6_000_000},
+		{"bounds overlap", offsets(0, 100_000), offsets(3_000_000, 3_000_000), Degraded, 100_000},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			in := healthy()
+			in.Workers, in.ClockOffsetsNS, in.ClockOffsetErrsNS = len(c.offs), c.offs, c.errs
+			s := signal(t, eval(t, in), SignalClockSpread)
+			if s.Verdict != c.want || s.Unmeasured || s.Value == nil || *s.Value != c.value {
+				t.Errorf("%+v, want %s with value %v", s, c.want, c.value)
+			}
+		})
+	}
+}
+
+func TestOneWorkerHasNoClockSpread(t *testing.T) {
+	in := healthy()
+	in.Workers, in.ClockOffsetsNS, in.ClockOffsetErrsNS = 1, []*int64{nil}, []*int64{nil}
+	s := signal(t, eval(t, in), SignalClockSpread)
+	if s.Verdict != Valid || s.Unmeasured || s.Value == nil || *s.Value != 0 {
+		t.Errorf("one worker: %+v, want VALID with spread 0, measured or not", s)
 	}
 }

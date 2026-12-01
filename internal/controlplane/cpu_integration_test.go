@@ -72,16 +72,7 @@ func TestIntegrationWorkerCPUVerdict(t *testing.T) {
 		{"overloaded", 95, health.Invalid, health.Invalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The verdict can be stored before the worker's next heartbeat
-			// says it is idle, and the controller rightly refuses a busy one.
-			until(t, 10*time.Second, "workers idle", func() bool {
-				for _, id := range ids {
-					if at, runID, ok := c.reg.Last(id); !ok || runID != "" || time.Since(at) > 2*time.Second {
-						return false
-					}
-				}
-				return true
-			})
+			e.waitIdle(c, ids)
 			cpu.set(tc.percent)
 			req := e.request(ids, func(r *RunRequest) { r.ID = e.prefix + "-cpu-" + tc.name; r.DurationMS = 3000 })
 			var created struct{ ID, Error string }
