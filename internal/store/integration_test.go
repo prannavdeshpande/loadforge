@@ -514,7 +514,7 @@ func hists(b byte) Hists {
 func TestIntegrationSnapshotInsertDedupes(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)
-	row := SnapshotRow{RunID: "run-snap", WorkerID: "w1", Seq: 4, IntervalStartNS: 1, IntervalEndNS: 2, IntervalNS: 1_000_000_000,
+	row := SnapshotRow{RunID: "run-snap", WorkerID: "w1", Seq: 4, IntervalStartNS: 1, IntervalEndNS: 2, IntervalNS: 1_000_000_000, DispatchNS: ptr(int64(1_000_000_000)),
 		Counts: Counts{Intended: 100, OK: 98, Err: 1, Timeout: 1}, Hists: hists(1),
 		CPU: CPU{NS: 3e8, WindowNS: 1e9, GOMAXPROCS: 2}}
 	if ins, err := s.InsertSnapshot(ctx, row); err != nil || !ins {
@@ -536,6 +536,21 @@ func TestIntegrationSnapshotInsertDedupes(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].OK != 98 || got[0].IntervalNS != 1_000_000_000 || !got[1].Final || got[1].Reason != "stop" {
 		t.Errorf("rows = %+v", got)
+	}
+	if d := got[0].DispatchNS; d == nil || *d != 1_000_000_000 {
+		t.Errorf("dispatch_ns = %v, want 1s", d)
+	}
+	// A row stored before migration 0006 has no dispatch window: it reads
+	// as nil (unmeasured), never as 0.
+	if _, err := s.Pool().Exec(ctx, `UPDATE run_snapshots SET dispatch_ns = NULL WHERE run_id = 'run-snap' AND worker_id = 'w2'`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.SnapshotsForSeq(ctx, "run-snap", 4); err != nil || len(got) != 2 || got[1].DispatchNS != nil {
+		t.Errorf("legacy row: %+v, %v", got, err)
+	}
+	// The schema holds the window inside its interval whatever the caller.
+	if _, err := s.Pool().Exec(ctx, `UPDATE run_snapshots SET dispatch_ns = interval_ns + 1 WHERE run_id = 'run-snap' AND worker_id = 'w1'`); err == nil {
+		t.Error("dispatch_ns beyond interval_ns stored")
 	}
 	bad := row
 	bad.Seq, bad.Reason, bad.Final = 5, "exploded", true
@@ -578,7 +593,8 @@ func TestIntegrationResultWrittenOnce(t *testing.T) {
 		t.Errorf("missing result: err = %v", err)
 	}
 	r := ResultRow{RunID: "run-res", ExpectedSnapshots: 10, ReceivedSnapshots: 9, IntervalNSTotal: 9_500_000_000,
-		Counts: Counts{Intended: 950, OK: 950}, Hists: hists(1), Percentiles: Percentiles{P50: 1000, Max: 2_000_000}}
+		DispatchNSTotal: ptr(int64(9_000_000_000)),
+		Counts:          Counts{Intended: 950, OK: 950}, Hists: hists(1), Percentiles: Percentiles{P50: 1000, Max: 2_000_000}}
 	if ins, err := s.PutResult(ctx, r); err != nil || !ins {
 		t.Fatalf("put: %v %v", ins, err)
 	}
@@ -591,7 +607,8 @@ func TestIntegrationResultWrittenOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ReceivedSnapshots != 9 || got.Max != 2_000_000 || got.IntervalNSTotal != 9_500_000_000 {
+	if got.ReceivedSnapshots != 9 || got.Max != 2_000_000 || got.IntervalNSTotal != 9_500_000_000 ||
+		got.DispatchNSTotal == nil || *got.DispatchNSTotal != 9_000_000_000 {
 		t.Errorf("result = %+v", got)
 	}
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "no-such-run", Hists: hists(1)}); err == nil {

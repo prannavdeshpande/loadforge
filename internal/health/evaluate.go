@@ -35,8 +35,10 @@ type Inputs struct {
 	TargetRatePerWorker float64
 	// DispatchWindowNS is the total time, summed over workers on their
 	// monotonic clocks, during which their dispatchers were scheduling
-	// requests. It excludes the drain after the last release. Nil when not
-	// reported; the rate signal is then unmeasured.
+	// requests (run_results.dispatch_ns_total, snapshot field dispatch_ns).
+	// It excludes time before t0 and the drain after the last release. Nil
+	// when a merged snapshot did not report it; the rate signal is then
+	// unmeasured.
 	DispatchWindowNS *int64
 
 	ExpectedSnapshots, ReceivedSnapshots int64
@@ -148,7 +150,7 @@ func Evaluate(in Inputs, t Thresholds) (Result, error) {
 	case !in.HasResult:
 		add(unmeasured(SignalAchievedRate, noResult))
 	case in.DispatchWindowNS == nil:
-		add(unmeasured(SignalAchievedRate, "workers do not report their dispatch window"))
+		add(unmeasured(SignalAchievedRate, "a merged snapshot did not report its dispatch window (snapshot version 3 or older)"))
 	case *in.DispatchWindowNS <= 0 || in.TargetRatePerWorker <= 0:
 		add(unmeasured(SignalAchievedRate, "no dispatch window or no target rate"))
 	default:

@@ -17,8 +17,9 @@ const SnapshotTopic = "loadforge.hdr.snapshots"
 
 // SnapshotVersion is the payload version written by Encode. Decode rejects
 // any other. Version 2 added the required interval_ns field; version 3 the
-// required CPU fields cpu_ns, cpu_window_ns and gomaxprocs.
-const SnapshotVersion = 3
+// required CPU fields cpu_ns, cpu_window_ns and gomaxprocs; version 4 the
+// required dispatch_ns.
+const SnapshotVersion = 4
 
 // StopReason says why a worker's stream ended. It is set only on the final
 // snapshot.
@@ -53,6 +54,11 @@ type Snapshot struct {
 	// IntervalNS is the interval's length on the worker's monotonic clock.
 	// Rates are computed from it, never from the wall-clock labels.
 	IntervalNS int64
+	// DispatchNS is the part of IntervalNS during which the worker's
+	// dispatcher was keeping to its schedule (engine.Interval.DispatchWindow):
+	// 0 for an interval spent only draining or before t0. The achieved ÷
+	// target rate signal is Σintended ÷ (rate × ΣDispatchNS) (design.md §5).
+	DispatchNS int64
 
 	Latency     *hdrhistogram.Histogram // completion − intended send time
 	SendDelay   *hdrhistogram.Histogram // execution start − intended send time
@@ -100,6 +106,9 @@ func (s *Snapshot) Validate() error {
 	}
 	if s.IntervalNS < 0 {
 		return fmt.Errorf("transport: snapshot interval_ns %d is negative", s.IntervalNS)
+	}
+	if s.DispatchNS < 0 || s.DispatchNS > s.IntervalNS {
+		return fmt.Errorf("transport: snapshot dispatch_ns %d is outside [0, interval_ns %d]", s.DispatchNS, s.IntervalNS)
 	}
 	if s.CPUNS < 0 || s.CPUWindowNS < 0 {
 		return fmt.Errorf("transport: snapshot cpu_ns %d or cpu_window_ns %d is negative", s.CPUNS, s.CPUWindowNS)
@@ -185,10 +194,11 @@ const (
 	fCPUNS         protowire.Number = 20 // process CPU time in the interval, required since version 3
 	fCPUWindowNS   protowire.Number = 21 // monotonic time the CPU reading covers; 0 = no reading
 	fGOMAXPROCS    protowire.Number = 22 // the worker's GOMAXPROCS, ≥ 1
+	fDispatchNS    protowire.Number = 23 // monotonic dispatch window within the interval, required since version 4
 )
 
 // lastKnownField is the highest field number this version defines.
-const lastKnownField = fGOMAXPROCS
+const lastKnownField = fDispatchNS
 
 // EncodeSnapshot validates s and serialises it.
 func EncodeSnapshot(s *Snapshot) ([]byte, error) {
@@ -215,6 +225,7 @@ func EncodeSnapshot(s *Snapshot) ([]byte, error) {
 	sint(fCPUNS, s.CPUNS)
 	sint(fCPUWindowNS, s.CPUWindowNS)
 	sint(fGOMAXPROCS, s.GOMAXPROCS)
+	sint(fDispatchNS, s.DispatchNS)
 	for _, h := range []struct {
 		n protowire.Number
 		h *hdrhistogram.Histogram
@@ -325,6 +336,8 @@ func DecodeSnapshot(b []byte) (*Snapshot, error) {
 			s.CPUWindowNS, err = sint64(num, typ, v)
 		case fGOMAXPROCS:
 			s.GOMAXPROCS, err = sint64(num, typ, v)
+		case fDispatchNS:
+			s.DispatchNS, err = sint64(num, typ, v)
 		}
 		if err != nil {
 			return nil, err
@@ -341,6 +354,9 @@ func DecodeSnapshot(b []byte) (*Snapshot, error) {
 	}
 	if !seen[fCPUNS] || !seen[fCPUWindowNS] || !seen[fGOMAXPROCS] {
 		return nil, errors.New("transport: snapshot cpu_ns, cpu_window_ns or gomaxprocs is missing")
+	}
+	if !seen[fDispatchNS] {
+		return nil, errors.New("transport: snapshot dispatch_ns is missing")
 	}
 	s.IntervalStart, s.IntervalEnd = time.Unix(0, start), time.Unix(0, end)
 	if err := s.Validate(); err != nil {

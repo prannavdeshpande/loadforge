@@ -125,6 +125,17 @@ func TestMergedResultCarriesTheStall(t *testing.T) {
 	if lag := us(res.LagP99); lag > 25*time.Millisecond {
 		t.Errorf("dispatch lag p99 = %v: the server stall leaked into the dispatcher", lag)
 	}
+	// Nor into the achieved rate: each worker's dispatch window is its 4s
+	// schedule, so the result's ≈ 8s of windows hold ≈ 800 releases.
+	if res.DispatchNSTotal == nil {
+		t.Fatal("dispatch window unmeasured: every snapshot carried one")
+	}
+	if w := time.Duration(*res.DispatchNSTotal); w < 8*time.Second-20*time.Millisecond || w > 8*time.Second+50*time.Millisecond {
+		t.Errorf("dispatch windows sum to %v, want ≈ 8s (two workers × 4s)", w)
+	}
+	if r := float64(res.Intended) / (100 * time.Duration(*res.DispatchNSTotal).Seconds()); r < 0.99 {
+		t.Errorf("achieved ÷ target = %.4f, want ≥ 0.99: the server stall was charged to the generator", r)
+	}
 
 	// The slow completions land in the second that holds ~3.5s, merged
 	// across both workers, not smeared away or only in the final interval.

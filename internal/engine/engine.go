@@ -27,7 +27,16 @@ type Config struct {
 
 	RequestTimeout time.Duration // per request, measured from execution start
 	DrainTimeout   time.Duration // after the last release; must be ≥ RequestTimeout
+
+	// Sleeper is how the dispatcher waits for each intended send time. Nil
+	// means SleepUntil. It exists so tests can make the dispatcher fall
+	// behind its schedule; production code leaves it nil.
+	Sleeper Sleeper
 }
+
+// Sleeper blocks until t or until ctx is done, returning ctx's error in the
+// latter case (see SleepUntil).
+type Sleeper func(ctx context.Context, t time.Time) error
 
 // Validate reports whether New would accept c.
 func (c Config) Validate() error {
@@ -60,9 +69,9 @@ type Engine struct {
 	stopCh   chan struct{}
 	stopAt   time.Time // written before stopCh is closed
 
-	// sleepUntil blocks until t or until ctx is done. Tests replace it to
-	// simulate a stalled dispatcher.
-	sleepUntil func(ctx context.Context, t time.Time) error
+	// sleepUntil blocks until t or until ctx is done: Config.Sleeper, or
+	// SleepUntil. Tests in this package also replace it directly.
+	sleepUntil Sleeper
 }
 
 type job struct {
@@ -88,12 +97,16 @@ func New(cfg Config, d Doer) (*Engine, error) {
 	if d == nil {
 		return nil, errors.New("engine: nil Doer")
 	}
+	sleep := cfg.Sleeper
+	if sleep == nil {
+		sleep = SleepUntil
+	}
 	return &Engine{
 		cfg:        cfg,
 		doer:       d,
 		rec:        newRecorder(min(cfg.MaxInFlight, runtime.GOMAXPROCS(0))),
 		stopCh:     make(chan struct{}),
-		sleepUntil: sleepUntil,
+		sleepUntil: sleep,
 	}, nil
 }
 
@@ -150,8 +163,16 @@ func (e *Engine) Run(ctx context.Context, t0 time.Time) (Result, error) {
 		}(e.rec.exec[k%len(e.rec.exec)])
 	}
 
-	err := e.dispatch(ctx, sched, t0.Add(e.cfg.Duration), queue)
+	schedEnd, err := e.dispatch(ctx, sched, t0.Add(e.cfg.Duration), queue)
 	close(queue)
+	// The dispatch window ends at the end of the schedule, or later if the
+	// dispatcher was still releasing overdue requests then. The drain that
+	// follows is not part of it (design.md §4.3).
+	dispatchEnd := time.Now()
+	if err == nil && dispatchEnd.Before(schedEnd) {
+		dispatchEnd = schedEnd
+	}
+	e.rec.endDispatch(dispatchEnd)
 
 	drained := make(chan struct{})
 	go func() {
@@ -191,7 +212,10 @@ func (e *Engine) Run(ctx context.Context, t0 time.Time) (Result, error) {
 // Stop moves end forward to the moment Stop was called. Requests intended
 // before then are still released, so a dispatcher that is behind when Stop
 // arrives still reports its lag instead of hiding it.
-func (e *Engine) dispatch(ctx context.Context, sched Schedule, end time.Time, queue chan<- job) error {
+//
+// It returns the end of the schedule it kept to: end, or the moment of Stop
+// if that came first.
+func (e *Engine) dispatch(ctx context.Context, sched Schedule, end time.Time, queue chan<- job) (time.Time, error) {
 	// sleepCtx also ends on Stop, so that a long sleep wakes up.
 	sleepCtx, cancelSleep := context.WithCancel(ctx)
 	defer cancelSleep()
@@ -207,14 +231,14 @@ func (e *Engine) dispatch(ctx context.Context, sched Schedule, end time.Time, qu
 	for i := uint64(0); ; i++ {
 		intended := sched.At(i)
 		if !intended.Before(end) {
-			return nil
+			return end, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return end, err
 		}
 		if err := e.sleepUntil(sleepCtx, intended); err != nil {
 			if err := ctx.Err(); err != nil {
-				return err
+				return end, err
 			}
 			// Stopped. stopCh is closed, so stopAt is visible.
 			if e.stopAt.Before(end) {
@@ -222,7 +246,7 @@ func (e *Engine) dispatch(ctx context.Context, sched Schedule, end time.Time, qu
 			}
 			sleepCtx = ctx
 			if !intended.Before(end) {
-				return nil
+				return end, nil
 			}
 			// Intended before the stop, so it is due now: release it.
 		}
@@ -290,7 +314,9 @@ func (e *Engine) execute(ctx context.Context, queue <-chan job, s *shard) {
 	}
 }
 
-func sleepUntil(ctx context.Context, t time.Time) error {
+// SleepUntil blocks until t or until ctx is done, and returns ctx's error in
+// the latter case. It is the dispatcher's default Sleeper.
+func SleepUntil(ctx context.Context, t time.Time) error {
 	d := time.Until(t)
 	if d <= 0 {
 		return ctx.Err()

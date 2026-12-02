@@ -122,6 +122,18 @@ func TestIngestRejects(t *testing.T) {
 			record: func(t *testing.T) Record { return rec(t, snap("r", "w1", 2, 999), 1) },
 			run:    "r", want: "reused",
 		},
+		{
+			name: "seq reused with a different dispatch window",
+			prepare: func(st *fakeStore, in *Ingester) {
+				_, _ = in.Handle(context.Background(), rec(t, good(), 0))
+			},
+			record: func(t *testing.T) Record {
+				s := good()
+				s.DispatchNS /= 2
+				return rec(t, s, 1)
+			},
+			run: "r", want: "reused",
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			st := newFakeStore()

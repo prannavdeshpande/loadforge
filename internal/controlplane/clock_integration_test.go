@@ -65,9 +65,9 @@ func TestIntegrationClockSpreadVerdict(t *testing.T) {
 		workers []string
 		skews   []time.Duration // per worker in workers
 		signal  health.Verdict  // the clock spread's band; "" = unmeasured
-		verdict health.Verdict  // the run's: the dispatch window is still unmeasured
+		verdict health.Verdict  // the run's, before dispatch lag is folded in
 	}{
-		{"aligned", ids[:3], []time.Duration{0, 2 * time.Millisecond, -time.Millisecond}, health.Valid, health.Degraded},
+		{"aligned", ids[:3], []time.Duration{0, 2 * time.Millisecond, -time.Millisecond}, health.Valid, health.Valid},
 		{"drifting", ids[:3], []time.Duration{0, 25 * time.Millisecond, 0}, health.Degraded, health.Degraded},
 		{"split", ids[:3], []time.Duration{0, 80 * time.Millisecond, 0}, health.Invalid, health.Invalid},
 		{"unprobed", []string{ids[0], ids[3]}, []time.Duration{0, 0}, "", health.Degraded},
@@ -134,16 +134,10 @@ func TestIntegrationClockSpreadVerdict(t *testing.T) {
 				t.Errorf("clock spread %+v, want %s", *sig, tc.signal)
 			}
 			// The run verdict is the worst signal. Dispatch lag is judged too,
-			// and every worker shares this -race test process on one host: a
-			// loaded machine can make it INVALID on lag alone, which says
-			// nothing about clocks. Anything else must match exactly.
-			switch {
-			case v.Verdict == string(tc.verdict):
-			case v.Verdict == string(health.Invalid) && slices.Equal(detail.Invalid, []string{health.SignalLagP99}):
-				t.Logf("run INVALID on dispatch lag alone (a loaded test machine), want %s otherwise", tc.verdict)
-			default:
-				t.Errorf("run verdict %s, want %s (detail %s)", v.Verdict, tc.verdict, v.VerdictDetail)
-			}
+			// and every worker shares this -race test process on one host, so
+			// its measured band is folded into the expectation; anything else
+			// must match exactly.
+			checkRunVerdict(t, v.Verdict, detail, tc.verdict)
 			// INVALID numbers are diagnostics, never headline results (§5).
 			if (v.Verdict == string(health.Invalid)) != (v.Results == nil && v.Diagnostics != nil) {
 				t.Errorf("verdict %s: results %v, diagnostics %v", v.Verdict, v.Results != nil, v.Diagnostics != nil)

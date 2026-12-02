@@ -65,9 +65,9 @@ func TestIntegrationWorkerCPUVerdict(t *testing.T) {
 		name    string
 		percent float64
 		signal  health.Verdict // the CPU signal's band
-		verdict health.Verdict // the run's: rate and clock offset are still unmeasured
+		verdict health.Verdict // the run's, before dispatch lag is folded in (one worker: no clock spread)
 	}{
-		{"healthy", 30, health.Valid, health.Degraded},
+		{"healthy", 30, health.Valid, health.Valid},
 		{"strained", 80, health.Degraded, health.Degraded},
 		{"overloaded", 95, health.Invalid, health.Invalid},
 	} {
@@ -109,11 +109,15 @@ func TestIntegrationWorkerCPUVerdict(t *testing.T) {
 			if math.Abs(*sig.Value-tc.percent) > 0.5 {
 				t.Errorf("CPU p95 = %.2f%%, injected %v%%", *sig.Value, tc.percent)
 			}
-			if sig.Verdict != tc.signal || v.Verdict != string(tc.verdict) {
-				t.Errorf("CPU signal %s, run verdict %s; want %s, %s", sig.Verdict, v.Verdict, tc.signal, tc.verdict)
+			if sig.Verdict != tc.signal {
+				t.Errorf("CPU signal %s, want %s", sig.Verdict, tc.signal)
 			}
+			if len(detail.Unmeasured) != 0 {
+				t.Errorf("unmeasured %v: every signal should be measured", detail.Unmeasured)
+			}
+			checkRunVerdict(t, v.Verdict, detail, tc.verdict)
 			// INVALID numbers are diagnostics, never headline results (§5).
-			if (tc.verdict == health.Invalid) != (v.Results == nil && v.Diagnostics != nil) {
+			if (v.Verdict == string(health.Invalid)) != (v.Results == nil && v.Diagnostics != nil) {
 				t.Errorf("verdict %s: results %v, diagnostics %v", v.Verdict, v.Results != nil, v.Diagnostics != nil)
 			}
 			res, err := e.st.GetResult(context.Background(), created.ID)

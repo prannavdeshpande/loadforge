@@ -157,7 +157,7 @@ func TestStopReleasesRequestsTheDispatcherIsBehindOn(t *testing.T) {
 		if at.Sub(t0) >= 300*time.Millisecond && stalled.CompareAndSwap(false, true) {
 			time.Sleep(200 * time.Millisecond)
 		}
-		return sleepUntil(ctx, at)
+		return SleepUntil(ctx, at)
 	}
 	time.AfterFunc(time.Until(t0.Add(400*time.Millisecond)), e.Stop)
 	out, err := e.Run(context.Background(), t0)

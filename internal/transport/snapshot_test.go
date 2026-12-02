@@ -26,6 +26,7 @@ func validSnapshot() *Snapshot {
 		RunID: "run-1", WorkerID: "w_7", Seq: 42,
 		IntervalStart: start, IntervalEnd: start.Add(time.Second),
 		IntervalNS:  int64(time.Second) + 417, // monotonic; need not match the labels
+		DispatchNS:  int64(time.Second) - 3_000,
 		Latency:     histOf(900, 2_000_000, 1_500, 60_000_000),
 		SendDelay:   histOf(10, 20, 30, 40),
 		DispatchLag: histOf(1, 2, 3, 4, 5),
@@ -60,6 +61,8 @@ func TestSnapshotRoundTripKeepsEveryField(t *testing.T) {
 			s.Unfinished = 3 // cut off while queued: counted, no latency
 		}},
 		{"no cpu reading", func(s *Snapshot) { s.CPUNS, s.CPUWindowNS = 0, 0 }},
+		{"drain only", func(s *Snapshot) { s.DispatchNS = 0 }},
+		{"whole interval dispatching", func(s *Snapshot) { s.DispatchNS = s.IntervalNS }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			want := validSnapshot()
@@ -147,6 +150,8 @@ func TestSnapshotDecodeRejectsBadInput(t *testing.T) {
 	// A version 2 payload: version 2 and no CPU fields.
 	v2 := setVersion(dropField(fCPUNS), 2)
 	v2 = dropFieldFrom(dropFieldFrom(v2, fCPUWindowNS), fGOMAXPROCS)
+	// A version 3 payload: version 3 and no dispatch_ns.
+	v3 := setVersion(dropField(fDispatchNS), 3)
 	wideHist, _ := hdrhistogram.New(1, 3_600_000_000, 3).Encode(hdrhistogram.V2CompressedEncodingCookieBase)
 
 	for name, b := range map[string][]byte{
@@ -155,7 +160,11 @@ func TestSnapshotDecodeRejectsBadInput(t *testing.T) {
 		"version 1":                v1,
 		"version 2":                v2,
 		"version 2 tag on v3 body": withVersion(2),
-		"unknown version":          withVersion(4),
+		"version 3":                v3,
+		"version 3 tag on v4 body": withVersion(3),
+		"unknown version":          withVersion(5),
+		"no dispatch_ns":           dropField(fDispatchNS),
+		"repeated dispatch_ns":     withVarint(good, fDispatchNS, protowire.EncodeZigZag(1)),
 		"no cpu_ns":                dropField(fCPUNS),
 		"no cpu_window_ns":         dropField(fCPUWindowNS),
 		"no gomaxprocs":            dropField(fGOMAXPROCS),
@@ -214,6 +223,8 @@ func TestSnapshotValidateRejectsInconsistentData(t *testing.T) {
 		"send delay count":     func(s *Snapshot) { _ = s.SendDelay.RecordValue(5) },
 		"negative count":       func(s *Snapshot) { s.Unfinished = -1 },
 		"negative interval_ns": func(s *Snapshot) { s.IntervalNS = -1 },
+		"negative dispatch_ns": func(s *Snapshot) { s.DispatchNS = -1 },
+		"dispatch > interval":  func(s *Snapshot) { s.DispatchNS = s.IntervalNS + 1 },
 		"missing histogram":    func(s *Snapshot) { s.SendDelay = nil },
 		"wrong precision":      func(s *Snapshot) { s.DispatchLag = hdrhistogram.New(1, 60_000_000, 2) },
 		"final without reason": func(s *Snapshot) { s.Final = true },

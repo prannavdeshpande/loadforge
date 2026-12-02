@@ -116,6 +116,14 @@ func testStallAppearsInTail(t *testing.T, maxInFlight, queueDepth int) {
 	if lag := p(res.DispatchLag, 99); lag > healthyLagP99 {
 		t.Errorf("dispatch lag p99 = %v, want ≤ %v: the server stall leaked into the dispatcher", lag, healthyLagP99)
 	}
+	// Nor into the achieved rate: the dispatch window is the 6s schedule,
+	// cut short only if the last request completed before the schedule's end.
+	if w := res.DispatchWindow; w < coDuration-time.Second/coRate || w > coDuration+healthyLagP99 {
+		t.Errorf("dispatch window = %v, want the scheduled %v", w, coDuration)
+	}
+	if r := achieved(res, coRate); r < 0.99 {
+		t.Errorf("achieved ÷ target = %.4f, want ≥ 0.99: a server stall was charged to the generator", r)
+	}
 	t.Logf("open loop: p50=%v p99=%v max=%v ≥1s=%d lag p99=%v send-delay max=%v",
 		p(res.Latency, 50), p(res.Latency, 99), dur(res.Latency.Max()), countAtLeast(res.Latency, time.Second),
 		p(res.DispatchLag, 99), dur(res.SendDelay.Max()))
@@ -231,7 +239,100 @@ func testGracefulStopDuringStall(t *testing.T, maxInFlight, queueDepth int) {
 	if lag := p(merged.DispatchLag, 99); lag > healthyLagP99 {
 		t.Errorf("dispatch lag p99 = %v, want ≤ %v", lag, healthyLagP99)
 	}
+	// The window ends at the stop, not when the drain of the stall ends.
+	if w, want := merged.DispatchWindow, e.stopAt.Sub(t0); w < want || w > want+healthyLagP99 {
+		t.Errorf("dispatch window = %v, want the %v up to the stop", w, want)
+	}
+	if r := achieved(merged, coRate); r < 0.99 {
+		t.Errorf("achieved ÷ target = %.4f, want ≥ 0.99", r)
+	}
 	t.Logf("graceful stop: intended=%d p99=%v max=%v ≥1s=%d final=[%v, %v]",
 		merged.Intended, p(merged.Latency, 99), dur(merged.Latency.Max()),
 		countAtLeast(merged.Latency, time.Second), res.Final.Start.Sub(t0), res.Final.End.Sub(t0))
+}
+
+// TestStallAtEndOfRun_DrainDoesNotLowerAchievedRate is the coordinated-
+// omission case for the dispatch window (design.md §4.3, §5): the server
+// freezes for 2s starting 0.5s before the schedule ends, so the run drains
+// for ~1.5s after its last release while the worker keeps rotating.
+//
+// 100 req/s for 3s, stall over [2.5s, 4.5s). The 50 requests intended in
+// [2.5s, 3s) complete at ~4.5s with latencies from 2s down to 1.5s: they are
+// the top 1.7%, so p99 ≥ 1.5s and the max is ≈ 2s. The generator kept to its
+// schedule, so achieved ÷ target must stay ≈ 1: the drain-only intervals
+// carry no dispatch window and nothing intended.
+func TestStallAtEndOfRun_DrainDoesNotLowerAchievedRate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs for ~5s")
+	}
+	timingtest.Exclusive(t) // asserts on dispatch lag: never alongside another such test
+	const (
+		duration = 3 * time.Second
+		stallAt  = 2500 * time.Millisecond
+	)
+	t0 := time.Now().Add(100 * time.Millisecond)
+	stub := stubserver.New(coLatency)
+	srv := httptest.NewServer(stub)
+	t.Cleanup(srv.Close)
+	timer := time.AfterFunc(time.Until(t0.Add(stallAt)), func() { stub.Stall(coStall) })
+	t.Cleanup(func() { timer.Stop() })
+
+	e, err := New(Config{
+		Rate: coRate, Duration: duration,
+		MaxInFlight: 1000, QueueDepth: 0,
+		RequestTimeout: 10 * time.Second, DrainTimeout: 10 * time.Second,
+	}, &HTTPDoer{Client: newClient(t), Method: http.MethodGet, URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated := rotateOnGrid(e, t0, time.Second)
+	res, err := e.Run(context.Background(), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAccounting(t, res.Total)
+	rot := <-rotated
+	merged := checkIntervalsCoverRun(t, t0, rot, res)
+	ivs := append(rot, res.Final)
+	checkWindows(t, ivs, res.Total)
+
+	want := int64(coRate * duration / time.Second)
+	if merged.Intended != want || merged.OK != want {
+		t.Errorf("intended=%d ok=%d, want %d each", merged.Intended, merged.OK, want)
+	}
+	// The stall is recorded in full.
+	if p99 := p(merged.Latency, 99); p99 < 1500*time.Millisecond {
+		t.Errorf("latency p99 = %v, want ≥ 1.5s: the stall at the end of the run is hidden", p99)
+	}
+	if max := dur(merged.Latency.Max()); max < 1950*time.Millisecond || max > 2200*time.Millisecond {
+		t.Errorf("latency max = %v, want ≈ 2s (1.95s–2.2s)", max)
+	}
+	if end := res.Final.End.Sub(t0); end < stallAt+coStall {
+		t.Errorf("run ended at %v, before the stall cleared at %v: it did not drain", end, stallAt+coStall)
+	}
+	// The drain is not charged to the generator.
+	drainOnly := 0
+	for k, iv := range ivs {
+		if !iv.Start.Before(e.rec.dispatchEnd) {
+			drainOnly++
+			if iv.DispatchWindow != 0 || iv.Intended != 0 {
+				t.Errorf("drain interval %d [%v, %v]: window %v, intended %d, want 0 and 0",
+					k, iv.Start.Sub(t0), iv.End.Sub(t0), iv.DispatchWindow, iv.Intended)
+			}
+		}
+	}
+	if drainOnly < 2 {
+		t.Errorf("%d drain-only intervals, want ≥ 2 (the rotation at 4s and the final one)", drainOnly)
+	}
+	if w := merged.DispatchWindow; w != e.rec.dispatchEnd.Sub(t0) || w < duration || w > duration+healthyLagP99 {
+		t.Errorf("dispatch window = %v, want the scheduled %v, not the %v the run lasted", w, duration, res.Final.End.Sub(t0))
+	}
+	if r := achieved(merged, coRate); r < 0.99 {
+		t.Errorf("achieved ÷ target = %.4f, want ≥ 0.99: the drain after a stall lowered the rate", r)
+	}
+	if lag := p(merged.DispatchLag, 99); lag > healthyLagP99 {
+		t.Errorf("dispatch lag p99 = %v, want ≤ %v", lag, healthyLagP99)
+	}
+	t.Logf("stall at end: p99=%v max=%v window=%v run=%v achieved=%.4f",
+		p(merged.Latency, 99), dur(merged.Latency.Max()), merged.DispatchWindow, res.Final.End.Sub(t0), achieved(merged, coRate))
 }
