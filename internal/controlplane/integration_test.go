@@ -369,15 +369,33 @@ func TestIntegrationFullRunWithStall(t *testing.T) {
 	} else {
 		t.Logf("worker CPU p95 = %.1f%%", *in.CPUP95Percent)
 	}
-	// Only the dispatch window is still unreported (§5). The workers share
-	// this host's clock, so the spread is measured and can never be INVALID.
-	wantUnmeasured := []string{health.SignalAchievedRate}
-	if v.Verdict != string(health.Degraded) || len(res.Invalid) != 0 || !slices.Equal(res.Unmeasured, wantUnmeasured) {
-		t.Errorf("verdict %s, invalid %v, unmeasured %v (want %v)", v.Verdict, res.Invalid, res.Unmeasured, wantUnmeasured)
+	// Every signal is measured (§5). The stall is the target's: the
+	// generator kept to its schedule, so the achieved rate must be VALID, and
+	// drops and completeness are exact. Lag, CPU (the whole binary's, three
+	// workers') and the clock spread depend on how loaded this one test
+	// process is: the workers share this host's clock, so the spread can
+	// never be INVALID, but its error bound comes from NATS round trips and
+	// can be too wide to prove VALID. Those bands are folded in by
+	// checkRunVerdict; none may be INVALID except lag.
+	if len(res.Unmeasured) != 0 || len(res.Invalid) != 0 {
+		t.Errorf("verdict %s, invalid %v, unmeasured %v (want none of either)", v.Verdict, res.Invalid, res.Unmeasured)
 	}
+	for _, s := range res.Signals {
+		switch s.Name {
+		case health.SignalLagP99, health.SignalCPU, health.SignalClockSpread:
+		default:
+			if s.Verdict != health.Valid {
+				t.Errorf("signal %s is %s (%v), want VALID: the target's stall was charged to the generator", s.Name, s.Verdict, fmtVal(s.Value))
+			}
+		}
+	}
+	if rate := runSignal(t, res, health.SignalAchievedRate); rate.Value != nil {
+		t.Logf("achieved ÷ target = %.4f", *rate.Value)
+	}
+	checkRunVerdict(t, v.Verdict, res, health.Valid, health.SignalCPU, health.SignalClockSpread)
 	r := v.Results
 	if r == nil {
-		t.Fatal("no results on a DEGRADED run")
+		t.Fatal("no results on a run that was not INVALID")
 	}
 	if r.ExpectedSnapshots == 0 || r.ReceivedSnapshots != r.ExpectedSnapshots || r.RejectedSnapshots != 0 {
 		t.Errorf("snapshots %d/%d, %d rejected", r.ReceivedSnapshots, r.ExpectedSnapshots, r.RejectedSnapshots)

@@ -25,6 +25,15 @@ type Interval struct {
 	// measures only the scheduler's own health.
 	DispatchLag *hdrhistogram.Histogram
 
+	// DispatchWindow is the part of the interval during which the
+	// dispatcher was keeping to its schedule: from t0 until the end of the
+	// schedule, or until its last overdue release if it was behind then.
+	// Time before t0 and the drain after the dispatcher has finished are
+	// excluded, so Intended ÷ (rate × DispatchWindow) is the achieved
+	// fraction of the target rate (design.md §4.3, §5). It is measured on
+	// the monotonic clock and never exceeds End − Start.
+	DispatchWindow time.Duration
+
 	Intended   int64 // released by the dispatcher
 	OK         int64
 	Errors     int64
@@ -47,6 +56,7 @@ func (iv *Interval) merge(o *Interval) {
 			p[0].Merge(p[1]) // same range on both sides, so nothing is dropped
 		}
 	}
+	iv.DispatchWindow += o.DispatchWindow
 	iv.Intended += o.Intended
 	iv.OK += o.OK
 	iv.Errors += o.Errors
@@ -86,8 +96,12 @@ type recorder struct {
 
 	rotateMu sync.Mutex
 	open     bool // between start and finish
+	t0       time.Time
 	last     time.Time
 	total    *Interval
+	// dispatchEnd is when the dispatch window closed; zero while the
+	// dispatcher is still running.
+	dispatchEnd time.Time
 }
 
 func newRecorder(execShards int) *recorder {
@@ -107,7 +121,31 @@ func newRecorder(execShards int) *recorder {
 func (r *recorder) start(t0 time.Time) {
 	r.rotateMu.Lock()
 	defer r.rotateMu.Unlock()
-	r.last, r.open = t0, true
+	r.t0, r.last, r.open = t0, t0, true
+}
+
+// endDispatch closes the dispatch window at end. Rotations after it count
+// no dispatch time past end.
+func (r *recorder) endDispatch(end time.Time) {
+	r.rotateMu.Lock()
+	defer r.rotateMu.Unlock()
+	r.dispatchEnd = end
+}
+
+// dispatchWindowLocked is the overlap of [from, to) with the dispatch
+// window [t0, dispatchEnd), dispatchEnd being open-ended while the
+// dispatcher runs.
+func (r *recorder) dispatchWindowLocked(from, to time.Time) time.Duration {
+	if !r.dispatchEnd.IsZero() && r.dispatchEnd.Before(to) {
+		to = r.dispatchEnd
+	}
+	if from.Before(r.t0) {
+		from = r.t0
+	}
+	if !to.After(from) {
+		return 0
+	}
+	return to.Sub(from)
 }
 
 // rotate closes the current interval at now and returns it. Every value
@@ -144,6 +182,8 @@ func (r *recorder) rotateLocked(now time.Time) Interval {
 		out.merge(s.spare)
 		s.spare.reset()
 	}
+	// After the merges: shards never carry a dispatch window.
+	out.DispatchWindow = r.dispatchWindowLocked(out.Start, out.End)
 	r.total.merge(out)
 	return *out
 }

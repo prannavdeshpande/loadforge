@@ -218,8 +218,9 @@ func (s *Store) FinalizeCandidates(ctx context.Context) ([]FinalizeCandidate, er
 }
 
 // VerdictInputs assembles the health signals for a run from Postgres, with
-// the run's thresholds. Worker CPU p95 comes from run_results (§4.5); the
-// dispatch window is not reported yet, so that signal is unmeasured. Aborted reflects the stored state;
+// the run's thresholds. Worker CPU p95 and the summed dispatch window come
+// from run_results (§4.5); the target rate is the stored config's per-worker
+// rate (constant while RATE is unsupported, §7). Aborted reflects the stored state;
 // a controller about to abort sets it itself.
 func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs, health.Thresholds, error) {
 	run, err := s.GetRun(ctx, runID)
@@ -267,6 +268,7 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 			in.LagP99US = &lag
 		}
 		in.CPUP95Percent = res.CPUP95Pct
+		in.DispatchWindowNS = res.DispatchNSTotal
 	}
 
 	err = s.pool.QueryRow(ctx, `SELECT

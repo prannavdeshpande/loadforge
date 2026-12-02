@@ -253,13 +253,20 @@ func TestIntegrationPipeline(t *testing.T) {
 		t.Fatalf("finalized a RUNNING run: %v", err)
 	}
 
-	publish(t, pub, final(snap(run, "w1", 3, 1000)), final(snap(run, "w2", 3, 2000)))
+	// Each final snapshot released one request, a third of a second at the
+	// run's 3 req/s, so the run kept exactly to its schedule.
+	lastW1, lastW2 := final(snap(run, "w1", 3, 1000)), final(snap(run, "w2", 3, 2000))
+	lastW1.DispatchNS, lastW2.DispatchNS = int64(time.Second/3), int64(time.Second/3)
+	publish(t, pub, lastW1, lastW2)
 	stopRun(t, st, run, tok, map[string]uint64{"w1": 3, "w2": 3})
 	res := waitResult(t, st, run, liveWait)
 
 	if res.ExpectedSnapshots != 8 || res.ReceivedSnapshots != 8 || res.RejectedSnapshots != 0 ||
 		res.Intended != 20 || res.OK != 20 || res.IntervalNSTotal != 8e9 {
 		t.Errorf("result = %+v", res)
+	}
+	if want := int64(6*time.Second + 2*(time.Second/3)); res.DispatchNSTotal == nil || *res.DispatchNSTotal != want {
+		t.Errorf("dispatch_ns_total = %v, want %d", res.DispatchNSTotal, want)
 	}
 	if res.Max < 400_000 || res.P50 < 1500 || res.P50 > 2600 {
 		t.Errorf("percentiles = %+v", res.Percentiles)
@@ -280,9 +287,10 @@ func TestIntegrationPipeline(t *testing.T) {
 		t.Errorf("progress TTL = %v", ttl)
 	}
 
-	// The controller's step: evaluate and complete. Worker CPU is measured
-	// (every snapshot reads 30%), but clock offsets and the dispatch window
-	// are not reported yet, so the honest verdict is DEGRADED, never VALID.
+	// The controller's step: evaluate and complete. Worker CPU (every
+	// snapshot reads 30%) and the achieved rate (20 releases over 6⅔s of
+	// dispatch windows at 3 req/s) are measured, but this test records no
+	// clock offsets, so the honest verdict is DEGRADED, never VALID.
 	in, th, err := st.VerdictInputs(context.Background(), run)
 	if err != nil {
 		t.Fatal(err)
@@ -291,7 +299,7 @@ func TestIntegrationPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantUnmeasured := []string{health.SignalAchievedRate, health.SignalClockSpread}
+	wantUnmeasured := []string{health.SignalClockSpread}
 	if v.Verdict != health.Degraded || len(v.Invalid) != 0 || !slices.Equal(v.Unmeasured, wantUnmeasured) {
 		t.Errorf("verdict = %s, invalid %v, unmeasured %v (want %v)", v.Verdict, v.Invalid, v.Unmeasured, wantUnmeasured)
 	}

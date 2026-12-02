@@ -34,7 +34,7 @@ func snap(run, w string, seq uint64, latUS ...int64) *transport.Snapshot {
 	start := testT0.Add(time.Duration(toI64(seq)) * time.Second)
 	return &transport.Snapshot{
 		RunID: run, WorkerID: w, Seq: seq,
-		IntervalStart: start, IntervalEnd: start.Add(time.Second), IntervalNS: int64(time.Second),
+		IntervalStart: start, IntervalEnd: start.Add(time.Second), IntervalNS: int64(time.Second), DispatchNS: int64(time.Second),
 		Latency: hist(latUS...), SendDelay: hist(lags...), DispatchLag: hist(lags...),
 		Intended: int64(len(latUS)), OK: int64(len(latUS)),
 		// 30% of 2 processors over the second.

@@ -367,6 +367,7 @@ func (s *fakeStore) VerdictInputs(_ context.Context, runID string) (health.Input
 		in.HasResult = true
 		in.Intended, in.Dropped = res.Intended, res.Dropped
 		in.ExpectedSnapshots, in.ReceivedSnapshots = res.ExpectedSnapshots, res.ReceivedSnapshots
+		in.DispatchWindowNS = res.DispatchNSTotal
 		if res.Intended > 0 {
 			lag := res.LagP99
 			in.LagP99US = &lag
@@ -625,6 +626,7 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 	}
 	lat, lag := engine.NewHistogram(), engine.NewHistogram()
 	res := store.ResultRow{RunID: runID}
+	var dispatchNS int64
 	reasons := map[string]transport.StopReason{}
 	for _, w := range workers {
 		if w.FinalSeq != nil {
@@ -640,6 +642,7 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 			lat.Merge(x.Latency)
 			lag.Merge(x.DispatchLag)
 			res.IntervalNSTotal += x.IntervalNS
+			dispatchNS += x.DispatchNS
 			res.Intended += x.Intended
 			res.OK += x.OK
 			res.Err += x.Errors
@@ -653,6 +656,9 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 		}
 	}
 	res.ReceivedSnapshots = min(res.ReceivedSnapshots, res.ExpectedSnapshots)
+	if res.ReceivedSnapshots > 0 {
+		res.DispatchNSTotal = &dispatchNS
+	}
 	res.P50, res.P90, res.P99 = lat.ValueAtQuantile(50), lat.ValueAtQuantile(90), lat.ValueAtQuantile(99)
 	res.P999, res.Max, res.LagP99 = lat.ValueAtQuantile(99.9), lat.Max(), lag.ValueAtQuantile(99)
 	a.st.mu.Lock()

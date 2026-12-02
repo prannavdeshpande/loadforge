@@ -323,3 +323,71 @@ func TestEmitterUnstartedRunHasZeroIntervalNS(t *testing.T) {
 		t.Fatalf("unstarted run: %+v", s)
 	}
 }
+
+type slowDoer time.Duration
+
+func (d slowDoer) Do(ctx context.Context) error {
+	t := time.NewTimer(time.Duration(d))
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Each snapshot carries the engine's dispatch window for its interval: the
+// windows sum to the run's, and the snapshots published while the run only
+// drains carry none (design.md §4.3).
+func TestEmitterCarriesDispatchWindow(t *testing.T) {
+	const duration = 300 * time.Millisecond
+	eng, err := engine.New(engine.Config{
+		Rate: 100, Duration: duration, MaxInFlight: 100,
+		RequestTimeout: time.Second, DrainTimeout: time.Second,
+	}, slowDoer(4*testPeriod)) // the tail drains for ~200ms, four rotations
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := &memPub{}
+	em := testEmitter(pub, 64)
+	t0 := time.Now().Add(20 * time.Millisecond)
+	em.Start(eng, t0)
+	res, err := eng.Run(context.Background(), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := em.Finish(context.Background(), res.Final, transport.ReasonCompleted); err != nil {
+		t.Fatal(err)
+	}
+	snaps := pub.delivered()
+	checkStream(t, snaps, transport.ReasonCompleted)
+
+	var sum, intended int64
+	drainOnly := 0
+	for _, s := range snaps {
+		if s.DispatchNS < 0 || s.DispatchNS > s.IntervalNS {
+			t.Errorf("seq %d: dispatch_ns %d outside [0, %d]", s.Seq, s.DispatchNS, s.IntervalNS)
+		}
+		if s.DispatchNS == 0 {
+			drainOnly++
+			if s.Intended != 0 {
+				t.Errorf("seq %d: %d intended with no dispatch window", s.Seq, s.Intended)
+			}
+		}
+		sum += s.DispatchNS
+		intended += s.Intended
+	}
+	if want := int64(res.Total.DispatchWindow); sum != want {
+		t.Errorf("dispatch_ns sums to %v, the engine's window is %v", time.Duration(sum), time.Duration(want))
+	}
+	if sum < int64(duration-10*time.Millisecond) {
+		t.Errorf("dispatch window %v, want ≈ %v", time.Duration(sum), duration)
+	}
+	if drainOnly < 2 {
+		t.Errorf("%d snapshots without a dispatch window, want ≥ 2 from the drain", drainOnly)
+	}
+	if intended != 30 {
+		t.Errorf("intended sums to %d, want 30", intended)
+	}
+}

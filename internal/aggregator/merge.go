@@ -21,6 +21,10 @@ import (
 type Merged struct {
 	N          int // snapshots added
 	IntervalNS int64
+	// dispatchNS sums the snapshots' dispatch windows; dispatchMissing is
+	// set once a snapshot without one (stored before version 4) is added.
+	dispatchNS      int64
+	dispatchMissing bool
 	store.Counts
 	latency, lag, sendDelay *hdrhistogram.Histogram
 }
@@ -45,6 +49,10 @@ func (m *Merged) Add(r store.SnapshotRow) error {
 	if r.IntervalNS < 0 {
 		return fmt.Errorf("aggregator: snapshot %s/%s/%d: negative interval_ns", r.RunID, r.WorkerID, r.Seq)
 	}
+	if d := r.DispatchNS; d != nil && (*d < 0 || *d > r.IntervalNS) {
+		return fmt.Errorf("aggregator: snapshot %s/%s/%d: dispatch_ns %d outside [0, interval_ns %d]",
+			r.RunID, r.WorkerID, r.Seq, *d, r.IntervalNS)
+	}
 	for _, p := range []struct {
 		name     string
 		dst, src *hdrhistogram.Histogram
@@ -56,6 +64,11 @@ func (m *Merged) Add(r store.SnapshotRow) error {
 	}
 	m.N++
 	m.IntervalNS += r.IntervalNS
+	if r.DispatchNS == nil {
+		m.dispatchMissing = true
+	} else {
+		m.dispatchNS += *r.DispatchNS
+	}
 	m.Counts.Add(r.Counts)
 	return nil
 }
@@ -71,6 +84,19 @@ func decodeHists(h store.Hists) (lat, lag, sd *hdrhistogram.Histogram, err error
 		return nil, nil, nil, fmt.Errorf("send_delay: %w", err)
 	}
 	return lat, lag, sd, nil
+}
+
+// DispatchNS is the sum of the merged snapshots' dispatch windows, the
+// denominator's time for achieved ÷ target rate (design.md §4.5, §5). It is
+// nil, so unmeasured, if any merged snapshot did not report one or nothing
+// was merged. Windows are summed, never averaged as per-snapshot ratios, so
+// a slow second followed by a catch-up second counts as what it was.
+func (m *Merged) DispatchNS() *int64 {
+	if m.dispatchMissing || m.N == 0 {
+		return nil
+	}
+	d := m.dispatchNS
+	return &d
 }
 
 // Percentiles reads the merged latency histogram (and the lag p99 from the
@@ -141,7 +167,7 @@ func snapshotRow(s *transport.Snapshot) (store.SnapshotRow, error) {
 	r := store.SnapshotRow{
 		RunID: s.RunID, WorkerID: s.WorkerID, Seq: s.Seq,
 		IntervalStartNS: s.IntervalStart.UnixNano(), IntervalEndNS: s.IntervalEnd.UnixNano(),
-		IntervalNS: s.IntervalNS,
+		IntervalNS: s.IntervalNS, DispatchNS: &s.DispatchNS,
 		Counts: store.Counts{Intended: s.Intended, OK: s.OK, Err: s.Errors, Timeout: s.Timeouts,
 			Dropped: s.Dropped, Unfinished: s.Unfinished, Clamped: s.Clamped},
 		CPU:   store.CPU{NS: s.CPUNS, WindowNS: s.CPUWindowNS, GOMAXPROCS: s.GOMAXPROCS},
@@ -163,10 +189,20 @@ func snapshotRow(s *transport.Snapshot) (store.SnapshotRow, error) {
 func sameSnapshot(a, b store.SnapshotRow) bool {
 	if a.RunID != b.RunID || a.WorkerID != b.WorkerID || a.Seq != b.Seq ||
 		a.IntervalStartNS != b.IntervalStartNS || a.IntervalEndNS != b.IntervalEndNS || a.IntervalNS != b.IntervalNS ||
+		!sameOptional(a.DispatchNS, b.DispatchNS) ||
 		a.Counts != b.Counts || a.CPU != b.CPU || a.Final != b.Final || a.Reason != b.Reason {
 		return false
 	}
 	al, ag, as, err1 := decodeHists(a.Hists)
 	bl, bg, bs, err2 := decodeHists(b.Hists)
 	return err1 == nil && err2 == nil && al.Equals(bl) && ag.Equals(bg) && as.Equals(bs)
+}
+
+// sameOptional reports whether two optional values are both absent or
+// equal.
+func sameOptional(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }

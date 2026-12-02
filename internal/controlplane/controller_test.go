@@ -103,10 +103,10 @@ func TestHappyPathCompletesWithVerdict(t *testing.T) {
 		}
 	}
 
-	// The verdict is the health engine's on the stored inputs, and it is
-	// never VALID while the dispatch window is unreported. The fake
-	// aggregator does not compute worker CPU p95, so CPU is unmeasured here
-	// too; the real aggregator's is covered by the integration tests
+	// The verdict is the health engine's on the stored inputs. The fake
+	// aggregator sums the dispatch windows but does not compute worker CPU
+	// p95, so CPU is unmeasured and the verdict is never VALID here; the
+	// real aggregator's is covered by the integration tests
 	// (TestIntegrationWorkerCPUVerdict), where the CPU source is controlled.
 	in, th, _ := h.st.VerdictInputs(context.Background(), id)
 	res, err := health.Evaluate(in, th)
@@ -116,11 +116,15 @@ func TestHappyPathCompletesWithVerdict(t *testing.T) {
 	if run.Verdict != res.Verdict || run.Verdict == health.Valid {
 		t.Errorf("verdict %s, health engine says %s", run.Verdict, res.Verdict)
 	}
-	if !slices.Equal(res.Unmeasured, []string{health.SignalAchievedRate, health.SignalCPU}) {
-		t.Errorf("unmeasured %v, want only achieved_rate and worker_cpu_p95", res.Unmeasured)
+	if !slices.Equal(res.Unmeasured, []string{health.SignalCPU}) {
+		t.Errorf("unmeasured %v, want only worker_cpu_p95", res.Unmeasured)
 	}
-	if res.Verdict == health.Invalid && !slices.Equal(res.Invalid, []string{health.SignalLagP99}) {
-		t.Errorf("INVALID for something other than a loaded test machine's dispatch lag: %v", res.Invalid)
+	// A loaded test machine can delay the dispatcher, which shows as lag
+	// and, if it is still behind at the end, as a short achieved rate.
+	for _, s := range res.Invalid {
+		if s != health.SignalLagP99 && s != health.SignalAchievedRate {
+			t.Errorf("INVALID for something other than a loaded test machine's dispatcher: %v", res.Invalid)
+		}
 	}
 	if _, held, _ := h.leases.Holder(context.Background(), store.RunLeaseKey(id)); held {
 		t.Error("lease still held after COMPLETED")

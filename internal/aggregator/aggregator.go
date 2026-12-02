@@ -261,9 +261,14 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 	if cpuP95 == nil {
 		log.Printf("aggregator: run %s: worker CPU p95 unmeasured: %s", runID, why)
 	}
+	dispatch := total.DispatchNS()
+	if dispatch == nil && total.N > 0 {
+		log.Printf("aggregator: run %s: dispatch window unmeasured: a snapshot predates version 4", runID)
+	}
 	return store.ResultRow{
 		CPUP95Pct:         cpuP95,
 		CPUSamples:        cpuSamples,
+		DispatchNSTotal:   dispatch,
 		RunID:             runID,
 		ExpectedSnapshots: want,
 		ReceivedSnapshots: received,

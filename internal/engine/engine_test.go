@@ -128,7 +128,7 @@ func TestOverdueRequestsReleasedNotSkipped(t *testing.T) {
 			if at.Sub(t0) >= 300*time.Millisecond && stalled.CompareAndSwap(false, true) {
 				time.Sleep(200 * time.Millisecond)
 			}
-			return sleepUntil(ctx, at)
+			return SleepUntil(ctx, at)
 		}
 	})
 

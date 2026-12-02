@@ -42,6 +42,11 @@ type Config struct {
 	// Tests inject a fake to report a chosen CPU percent.
 	CPU procstat.Source
 
+	// Sleeper is how the engine's dispatcher waits for each intended send
+	// time; nil means engine.SleepUntil. Tests inject a slow one to make the
+	// dispatcher fall behind its schedule (design.md §5, achieved ÷ target).
+	Sleeper engine.Sleeper
+
 	// Now is this worker's wall clock, read when answering a clock probe
 	// and when turning START's start_at into t0; nil means time.Now. Tests
 	// inject a skewed clock, which then really shifts the worker's start.
@@ -335,6 +340,7 @@ func (w *Worker) engineConfig(p *transport.Prepare) (engine.Config, error) {
 		QueueDepth:     p.QueueDepth,
 		RequestTimeout: time.Duration(p.RequestTimeoutMS) * time.Millisecond,
 		DrainTimeout:   time.Duration(p.DrainTimeoutMS) * time.Millisecond,
+		Sleeper:        w.cfg.Sleeper,
 	}
 	return cfg, cfg.Validate()
 }

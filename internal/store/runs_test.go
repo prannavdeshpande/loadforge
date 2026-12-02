@@ -75,6 +75,14 @@ func TestAckAndRowShapeCheckedBeforeWriting(t *testing.T) {
 	if _, err := s.InsertSnapshot(ctx, SnapshotRow{RunID: "r1", WorkerID: "w1", Hists: h}); err == nil {
 		t.Error("snapshot without gomaxprocs accepted")
 	}
+	cpu := CPU{GOMAXPROCS: 1}
+	if _, err := s.InsertSnapshot(ctx, SnapshotRow{RunID: "r1", WorkerID: "w1", Hists: h, CPU: cpu, IntervalNS: 10}); err == nil {
+		t.Error("snapshot without dispatch_ns accepted")
+	}
+	over := int64(11)
+	if _, err := s.InsertSnapshot(ctx, SnapshotRow{RunID: "r1", WorkerID: "w1", Hists: h, CPU: cpu, IntervalNS: 10, DispatchNS: &over}); err == nil {
+		t.Error("snapshot with dispatch_ns beyond its interval accepted")
+	}
 	p95 := 40.0
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "r1", Hists: h, CPUP95Pct: &p95}); err == nil {
 		t.Error("result with a CPU p95 from no samples accepted")
