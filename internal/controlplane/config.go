@@ -45,6 +45,13 @@ type Config struct {
 	ClockProbeTimeout  time.Duration
 	StartLead          time.Duration // start_at = now + StartLead
 	StartAckMargin     time.Duration // START acks are due by start_at − StartAckMargin
+	// RateLead is how far ahead a RATE takes effect: effective_at = now +
+	// RateLead. Every member must ack by effective_at − RateAckMargin, or
+	// the run aborts, so no worker switches rate while another does not
+	// (design.md §6.1). A rate request is skipped if effective_at +
+	// RateAckMargin would not fall before the end of the run.
+	RateLead      time.Duration
+	RateAckMargin time.Duration
 	// FinalSnapshotTimeout is the workers' budget for delivering the final
 	// snapshot before acking STOP (worker.Config.FinalTimeout).
 	FinalSnapshotTimeout time.Duration
@@ -97,6 +104,8 @@ func DefaultConfig() Config {
 		ClockProbeTimeout:    250 * time.Millisecond,
 		StartLead:            2 * time.Second,
 		StartAckMargin:       500 * time.Millisecond,
+		RateLead:             2 * time.Second,
+		RateAckMargin:        500 * time.Millisecond,
 		FinalSnapshotTimeout: 30 * time.Second,
 		StopMargin:           2 * time.Second,
 		RetryInterval:        500 * time.Millisecond,
@@ -132,6 +141,7 @@ func (c Config) Validate() error {
 		"RetryInterval": c.RetryInterval, "MaxRetryInterval": c.MaxRetryInterval, "FinalizeWait": c.FinalizeWait,
 		"FinalizePoll": c.FinalizePoll, "StopPoll": c.StopPoll, "OrphanSweep": c.OrphanSweep, "StoreTimeout": c.StoreTimeout,
 		"ClockProbeInterval": c.ClockProbeInterval, "ClockProbeTimeout": c.ClockProbeTimeout,
+		"RateLead": c.RateLead, "RateAckMargin": c.RateAckMargin,
 	} {
 		if d <= 0 {
 			return fmt.Errorf("controlplane: %s must be positive", name)
@@ -152,6 +162,8 @@ func (c Config) Validate() error {
 		return fmt.Errorf("controlplane: HeartbeatInterval (%v) must be at most half of DeadManTimeout (%v)", c.HeartbeatInterval, c.DeadManTimeout)
 	case c.StartAckMargin >= c.StartLead:
 		return fmt.Errorf("controlplane: StartAckMargin (%v) must be below StartLead (%v)", c.StartAckMargin, c.StartLead)
+	case c.RateAckMargin >= c.RateLead:
+		return fmt.Errorf("controlplane: RateAckMargin (%v) must be below RateLead (%v)", c.RateAckMargin, c.RateLead)
 	case c.MaxRetryInterval < c.RetryInterval:
 		return errors.New("controlplane: MaxRetryInterval must be at least RetryInterval")
 	case c.OrphanSweep > c.LeaseTTL:

@@ -25,6 +25,7 @@ func (c *Controller) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /runs", c.handleCreate)
 	mux.HandleFunc("POST /runs/{id}/stop", c.handleStop)
+	mux.HandleFunc("POST /runs/{id}/rate", c.handleRate)
 	mux.HandleFunc("GET /runs/{id}", c.handleGet)
 	mux.HandleFunc("GET /runs/{id}/live", c.handleLive)
 	return mux
@@ -53,6 +54,23 @@ func (c *Controller) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "stop_requested": true})
+}
+
+func (c *Controller) handleRate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req RateRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<16))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "body: "+err.Error())
+		return
+	}
+	reqID, err := c.RequestRate(r.Context(), id, req)
+	if err != nil {
+		c.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "rate_request_id": reqID, "rate_per_worker": req.RatePerWorker})
 }
 
 // RunView is GET /runs/{id}. Results appear only once the run has its

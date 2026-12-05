@@ -161,7 +161,7 @@ func TestDispatchWindowZeroWhenStoppedBeforeStart(t *testing.T) {
 func TestDispatchWindowClipsToT0(t *testing.T) {
 	r := newRecorder(1)
 	t0 := time.Now()
-	r.start(t0)
+	r.start(t0, []Schedule{{t0: t0, mrate: 1000}})
 	if w := r.dispatchWindowLocked(t0.Add(-time.Second), t0.Add(time.Second)); w != time.Second {
 		t.Errorf("window from before t0 = %v, want 1s", w)
 	}

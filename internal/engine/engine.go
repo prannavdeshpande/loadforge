@@ -69,6 +69,16 @@ type Engine struct {
 	stopCh   chan struct{}
 	stopAt   time.Time // written before stopCh is closed
 
+	// Rate changes (design.md §4.2). segMu serialises SetRate, Run's start
+	// and Stop's closing of the schedule; the dispatcher reads the segments
+	// lock-free through rec.segs. rateCh wakes a sleeping dispatcher when a
+	// segment is added.
+	segMu   sync.Mutex
+	t0      time.Time  // zero until Run starts
+	pending []Schedule // segments accepted before Run started
+	closed  bool       // stopped: no further segments
+	rateCh  chan struct{}
+
 	// sleepUntil blocks until t or until ctx is done: Config.Sleeper, or
 	// SleepUntil. Tests in this package also replace it directly.
 	sleepUntil Sleeper
@@ -106,6 +116,7 @@ func New(cfg Config, d Doer) (*Engine, error) {
 		doer:       d,
 		rec:        newRecorder(min(cfg.MaxInFlight, runtime.GOMAXPROCS(0))),
 		stopCh:     make(chan struct{}),
+		rateCh:     make(chan struct{}, 1),
 		sleepUntil: sleep,
 	}, nil
 }
@@ -128,9 +139,74 @@ func (e *Engine) Rotate() (iv Interval, ok bool) {
 // once; before Run it makes Run release nothing.
 func (e *Engine) Stop() {
 	e.stopOnce.Do(func() {
+		e.segMu.Lock()
+		e.closed = true
+		e.segMu.Unlock()
 		e.stopAt = time.Now()
 		close(e.stopCh)
 	})
+}
+
+// MilliRate is rate in the schedule's resolution, milli-requests per
+// second: the unit of Interval.TargetMRate.
+func MilliRate(rate float64) (int64, error) {
+	m, err := scaleRate(rate)
+	return int64(m), err //nolint:gosec // G115: scaleRate bounds m to 1e15
+}
+
+// SetRate changes the schedule's rate from at onwards: requests intended
+// before at keep their times, and from at the schedule restarts as
+// t = at + j/rate (design.md §4.2). at must be derived from time.Now, lie in
+// the future, and come after any earlier change. Once Run has started it
+// must also lie within (t0, t0+Duration); a change accepted before Run is
+// checked against t0 when Run starts. A stopped engine accepts no change.
+//
+// Because at is in the future, no request intended at or after it can have
+// been released yet, so no intended time that is already fixed ever moves.
+func (e *Engine) SetRate(rate float64, at time.Time) error {
+	mrate, err := scaleRate(rate)
+	if err != nil {
+		return err
+	}
+	e.segMu.Lock()
+	defer e.segMu.Unlock()
+	if e.closed {
+		return errors.New("engine: stopped")
+	}
+	if !at.After(time.Now()) {
+		return fmt.Errorf("engine: rate change at %v is not in the future", at)
+	}
+	seg := Schedule{t0: at, mrate: mrate}
+	if e.t0.IsZero() {
+		if n := len(e.pending); n > 0 && !at.After(e.pending[n-1].t0) {
+			return errors.New("engine: rate change is not after the previous one")
+		}
+		e.pending = append(e.pending, seg)
+		return nil
+	}
+	if err := e.checkSegmentLocked(e.rec.schedule(), seg); err != nil {
+		return err
+	}
+	e.rec.addSegment(seg)
+	select {
+	case e.rateCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// checkSegmentLocked reports whether seg may follow segs in a run that
+// started at e.t0.
+func (e *Engine) checkSegmentLocked(segs []Schedule, seg Schedule) error {
+	switch {
+	case !seg.t0.After(e.t0):
+		return fmt.Errorf("engine: rate change at t0%+v is not after t0", seg.t0.Sub(e.t0))
+	case !seg.t0.Before(e.t0.Add(e.cfg.Duration)):
+		return fmt.Errorf("engine: rate change at t0+%v is not before the end of the run (%v)", seg.t0.Sub(e.t0), e.cfg.Duration)
+	case !seg.t0.After(segs[len(segs)-1].t0):
+		return errors.New("engine: rate change is not after the previous one")
+	}
+	return nil
 }
 
 // Run generates load starting at t0 and returns the totals for the whole
@@ -144,9 +220,21 @@ func (e *Engine) Run(ctx context.Context, t0 time.Time) (Result, error) {
 	if !e.started.CompareAndSwap(false, true) {
 		return Result{}, errors.New("engine: Run called more than once")
 	}
-	sched := Schedule{t0: t0}
-	sched.mrate, _ = scaleRate(e.cfg.Rate) // validated in New
-	e.rec.start(t0)
+	first := Schedule{t0: t0}
+	first.mrate, _ = scaleRate(e.cfg.Rate) // validated in New
+	e.segMu.Lock()
+	e.t0 = t0
+	segs := []Schedule{first}
+	for _, seg := range e.pending {
+		if err := e.checkSegmentLocked(segs, seg); err != nil {
+			e.segMu.Unlock()
+			return Result{}, err
+		}
+		segs = append(segs, seg)
+	}
+	e.pending = nil
+	e.rec.start(t0, segs)
+	e.segMu.Unlock()
 
 	// execCtx outlives dispatching so in-flight requests can drain. It ends
 	// when ctx is cancelled or the drain deadline passes.
@@ -163,7 +251,7 @@ func (e *Engine) Run(ctx context.Context, t0 time.Time) (Result, error) {
 		}(e.rec.exec[k%len(e.rec.exec)])
 	}
 
-	schedEnd, err := e.dispatch(ctx, sched, t0.Add(e.cfg.Duration), queue)
+	schedEnd, err := e.dispatch(ctx, t0.Add(e.cfg.Duration), queue)
 	close(queue)
 	// The dispatch window ends at the end of the schedule, or later if the
 	// dispatcher was still releasing overdue requests then. The drain that
@@ -200,7 +288,7 @@ func (e *Engine) Run(ctx context.Context, t0 time.Time) (Result, error) {
 	}
 	final := e.rec.finish(end)
 	total := e.rec.totals()
-	total.Start, total.End = t0, end
+	total.Start, total.End = t0, final.End // final.End ≥ end if a rotation got there first
 	return Result{Total: total, Final: final}, err
 }
 
@@ -215,21 +303,39 @@ func (e *Engine) Run(ctx context.Context, t0 time.Time) (Result, error) {
 //
 // It returns the end of the schedule it kept to: end, or the moment of Stop
 // if that came first.
-func (e *Engine) dispatch(ctx context.Context, sched Schedule, end time.Time, queue chan<- job) (time.Time, error) {
-	// sleepCtx also ends on Stop, so that a long sleep wakes up.
-	sleepCtx, cancelSleep := context.WithCancel(ctx)
-	defer cancelSleep()
-	go func() {
-		select {
-		case <-e.stopCh:
-			cancelSleep()
-		case <-sleepCtx.Done():
-		}
-	}()
+//
+// The schedule is a list of segments (SetRate): request j of segment k is
+// intended at start_k + j/rate_k, and segment k ends where segment k+1
+// starts. Slots of segment k at or after that point are never released.
+func (e *Engine) dispatch(ctx context.Context, end time.Time, queue chan<- job) (time.Time, error) {
+	// sleepCtx also ends on Stop and on a rate change, so that a long sleep
+	// wakes up. After a rate change a new one is made; after Stop no wake-up
+	// is needed any more.
+	newSleep := func() (context.Context, context.CancelFunc) {
+		sc, cancel := context.WithCancel(ctx)
+		go func() {
+			select {
+			case <-e.stopCh:
+				cancel()
+			case <-e.rateCh:
+				cancel()
+			case <-sc.Done():
+			}
+		}()
+		return sc, cancel
+	}
+	sleepCtx, cancelSleep := newSleep() //nolint:contextcheck // newSleep derives it from ctx
+	defer func() { cancelSleep() }()
 
 	d := e.rec.dispatch
-	for i := uint64(0); ; i++ {
-		intended := sched.At(i)
+	k, j := 0, uint64(0)
+	for {
+		segs := e.rec.schedule()
+		intended := segs[k].At(j)
+		if k+1 < len(segs) && !intended.Before(segs[k+1].t0) {
+			k, j = k+1, 0 // the next segment takes over from its start
+			continue
+		}
 		if !intended.Before(end) {
 			return end, nil
 		}
@@ -240,16 +346,29 @@ func (e *Engine) dispatch(ctx context.Context, sched Schedule, end time.Time, qu
 			if err := ctx.Err(); err != nil {
 				return end, err
 			}
+			select {
+			case <-e.stopCh:
+			default:
+				// A rate change: look at the segments again.
+				cancelSleep()
+				sleepCtx, cancelSleep = newSleep()
+				continue
+			}
 			// Stopped. stopCh is closed, so stopAt is visible.
 			if e.stopAt.Before(end) {
 				end = e.stopAt
 			}
-			sleepCtx = ctx
+			cancelSleep()
+			sleepCtx, cancelSleep = ctx, func() {}
+			if segs = e.rec.schedule(); k+1 < len(segs) && !intended.Before(segs[k+1].t0) {
+				continue // a segment that began before the stop takes over
+			}
 			if !intended.Before(end) {
 				return end, nil
 			}
 			// Intended before the stop, so it is due now: release it.
 		}
+		j++
 		lag := time.Since(intended)
 
 		dropped := false

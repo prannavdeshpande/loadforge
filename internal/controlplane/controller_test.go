@@ -46,6 +46,8 @@ func TestConfigRejectsBrokenInvariants(t *testing.T) {
 		"no gate margin":             func(c *Config) { c.GateMargin = 0 },
 		"heartbeat too slow":         func(c *Config) { c.HeartbeatInterval = 3 * time.Second },
 		"ack margin beyond lead":     func(c *Config) { c.StartAckMargin = c.StartLead },
+		"rate margin beyond lead":    func(c *Config) { c.RateAckMargin = c.RateLead },
+		"no rate lead":               func(c *Config) { c.RateLead = 0 },
 		"sweep slower than TTL":      func(c *Config) { c.OrphanSweep = 2 * c.LeaseTTL },
 		"retry backoff below retry":  func(c *Config) { c.MaxRetryInterval = c.RetryInterval / 2 },
 		"zero prepare timeout":       func(c *Config) { c.PrepareTimeout = 0 },

@@ -242,9 +242,8 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 		return health.Inputs{}, health.Thresholds{}, err
 	}
 	in := health.Inputs{
-		Aborted:             run.State == runstate.Aborted,
-		Workers:             len(workers),
-		TargetRatePerWorker: cfg.Rate,
+		Aborted: run.State == runstate.Aborted,
+		Workers: len(workers),
 	}
 	for _, w := range workers {
 		in.ClockOffsetsNS = append(in.ClockOffsetsNS, w.ClockOffsetNS)
@@ -269,6 +268,13 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 		}
 		in.CPUP95Percent = res.CPUP95Pct
 		in.DispatchWindowNS = res.DispatchNSTotal
+		if res.ExpectedMReqTotal != nil {
+			e := float64(*res.ExpectedMReqTotal) / 1000
+			in.ExpectedReleases = &e
+		}
+	}
+	if in.TargetRateMismatches, err = s.targetRateMismatches(ctx, runID, cfg.Rate); err != nil {
+		return health.Inputs{}, health.Thresholds{}, err
 	}
 
 	err = s.pool.QueryRow(ctx, `SELECT

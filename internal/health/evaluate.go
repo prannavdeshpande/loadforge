@@ -3,6 +3,7 @@ package health
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // Signal names, as they appear in verdict_detail.
@@ -30,16 +31,26 @@ type Inputs struct {
 
 	LagP99US *int64 // merged dispatch-lag p99; nil when nothing was released
 
-	Intended            int64
-	Dropped             int64
-	TargetRatePerWorker float64
-	// DispatchWindowNS is the total time, summed over workers on their
-	// monotonic clocks, during which their dispatchers were scheduling
-	// requests (run_results.dispatch_ns_total, snapshot field dispatch_ns).
-	// It excludes time before t0 and the drain after the last release. Nil
-	// when a merged snapshot did not report it; the rate signal is then
-	// unmeasured.
+	Intended int64
+	Dropped  int64
+	// ExpectedReleases is how many releases the workers' schedules called
+	// for during their dispatch windows, summed over every snapshot of
+	// every worker (run_results.expected_mreq_total / 1000, snapshot field
+	// expected_mreq). It is the integral of each worker's schedule rate
+	// over its window, so it follows mid-run rate changes (RATE) and leaves
+	// out time before t0 and the drain. Nil when a merged snapshot did not
+	// report it (version 4 or older); the rate signal is then unmeasured.
+	ExpectedReleases *float64
+	// DispatchWindowNS is the summed dispatch window
+	// (run_results.dispatch_ns_total), reported in the rate signal's detail
+	// only. Nil when a merged snapshot did not report it.
 	DispatchWindowNS *int64
+
+	// TargetRateMismatches lists the members whose final snapshot reports a
+	// schedule rate (target_mrate) other than the last rate the run
+	// commanded: a worker that acknowledged a RATE without applying it, or
+	// applied one it was not sent. Each is a protocol violation.
+	TargetRateMismatches []string
 
 	ExpectedSnapshots, ReceivedSnapshots int64
 
@@ -149,14 +160,17 @@ func Evaluate(in Inputs, t Thresholds) (Result, error) {
 	switch {
 	case !in.HasResult:
 		add(unmeasured(SignalAchievedRate, noResult))
-	case in.DispatchWindowNS == nil:
-		add(unmeasured(SignalAchievedRate, "a merged snapshot did not report its dispatch window (snapshot version 3 or older)"))
-	case *in.DispatchWindowNS <= 0 || in.TargetRatePerWorker <= 0:
-		add(unmeasured(SignalAchievedRate, "no dispatch window or no target rate"))
+	case in.ExpectedReleases == nil:
+		add(unmeasured(SignalAchievedRate, "a merged snapshot did not report its expected releases (snapshot version 4 or older)"))
+	case *in.ExpectedReleases <= 0:
+		add(unmeasured(SignalAchievedRate, "nothing was scheduled: no dispatch window"))
 	default:
-		want := in.TargetRatePerWorker * float64(*in.DispatchWindowNS) / 1e9
-		ratio := float64(in.Intended) / want
-		add(Signal{Name: SignalAchievedRate, Value: num(ratio), Unit: "ratio",
+		ratio := float64(in.Intended) / *in.ExpectedReleases
+		detail := fmt.Sprintf("%d released of %.3f scheduled", in.Intended, *in.ExpectedReleases)
+		if in.DispatchWindowNS != nil {
+			detail += fmt.Sprintf(" over %v of dispatch window", time.Duration(*in.DispatchWindowNS))
+		}
+		add(Signal{Name: SignalAchievedRate, Value: num(ratio), Unit: "ratio", Detail: detail,
 			Verdict: higherIsBetter(ratio, t.RateValid, t.RateDegraded)})
 	}
 
@@ -217,8 +231,12 @@ func Evaluate(in Inputs, t Thresholds) (Result, error) {
 		add(Signal{Name: SignalWorkerLost, Verdict: Valid, Value: num(0)})
 	}
 
-	if in.ProtocolViolations > 0 {
-		add(Signal{Name: SignalProtocolViolation, Verdict: Invalid, Value: num(float64(in.ProtocolViolations))})
+	if n := in.ProtocolViolations + int64(len(in.TargetRateMismatches)); n > 0 {
+		sig := Signal{Name: SignalProtocolViolation, Verdict: Invalid, Value: num(float64(n))}
+		if len(in.TargetRateMismatches) > 0 {
+			sig.Detail = fmt.Sprintf("final schedule rate differs from the commanded rate on %v", in.TargetRateMismatches)
+		}
+		add(sig)
 	} else {
 		add(Signal{Name: SignalProtocolViolation, Verdict: Valid, Value: num(0)})
 	}

@@ -15,9 +15,10 @@ import (
 func aggSnapshot(run, w string, seq uint64, final bool) SnapshotRow {
 	r := SnapshotRow{
 		RunID: run, WorkerID: w, Seq: seq, IntervalStartNS: seqNS(seq), IntervalEndNS: seqNS(seq + 1),
-		IntervalNS: 1e9, DispatchNS: ptr(int64(1e9)), Counts: Counts{Intended: 10, OK: 10},
-		Hists: Hists{Latency: []byte("l"), Lag: []byte("g"), SendDelay: []byte("s")},
-		CPU:   CPU{NS: 3e8, WindowNS: 1e9, GOMAXPROCS: 2},
+		IntervalNS: 1e9, DispatchNS: ptr(int64(1e9)), ExpectedMReq: ptr(int64(10_000)), TargetMRate: ptr(int64(100_000)),
+		Counts: Counts{Intended: 10, OK: 10},
+		Hists:  Hists{Latency: []byte("l"), Lag: []byte("g"), SendDelay: []byte("s")},
+		CPU:    CPU{NS: 3e8, WindowNS: 1e9, GOMAXPROCS: 2},
 	}
 	if final {
 		r.Final, r.Reason = true, "stop"
@@ -205,7 +206,7 @@ func TestIntegrationVerdictInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if th != health.DefaultThresholds() || in.Workers != 2 || in.TargetRatePerWorker != 100 || in.HasResult || in.Aborted ||
+	if th != health.DefaultThresholds() || in.Workers != 2 || in.ExpectedReleases != nil || in.HasResult || in.Aborted ||
 		len(in.ClockOffsetsNS) != 2 || *in.ClockOffsetsNS[0] != off || in.ClockOffsetsNS[1] != nil ||
 		len(in.ClockOffsetErrsNS) != 2 || *in.ClockOffsetErrsNS[0] != offErr || in.ClockOffsetErrsNS[1] != nil ||
 		in.CPUP95Percent != nil || in.DispatchWindowNS != nil || in.ProtocolViolations != 0 {
@@ -223,7 +224,7 @@ func TestIntegrationVerdictInputs(t *testing.T) {
 	}
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "vin", ExpectedSnapshots: 10, ReceivedSnapshots: 9,
 		Counts: Counts{Intended: 1000, OK: 998, Dropped: 2}, Hists: aggSnapshot("", "", 0, false).Hists,
-		Percentiles: Percentiles{LagP99: 1234}, DispatchNSTotal: ptr(int64(10e9))}); err != nil {
+		Percentiles: Percentiles{LagP99: 1234}, DispatchNSTotal: ptr(int64(10e9)), ExpectedMReqTotal: ptr(int64(1_000_000))}); err != nil {
 		t.Fatal(err)
 	}
 	in, _, err = s.VerdictInputs(ctx, "vin")
@@ -233,7 +234,8 @@ func TestIntegrationVerdictInputs(t *testing.T) {
 	if !in.HasResult || *in.LagP99US != 1234 || in.Intended != 1000 || in.Dropped != 2 ||
 		in.ExpectedSnapshots != 10 || in.ReceivedSnapshots != 9 ||
 		len(in.LostWorkers) != 1 || in.LostWorkers[0] != "w2" || in.ProtocolViolations != 2 ||
-		in.DispatchWindowNS == nil || *in.DispatchWindowNS != 10e9 {
+		in.DispatchWindowNS == nil || *in.DispatchWindowNS != 10e9 ||
+		in.ExpectedReleases == nil || *in.ExpectedReleases != 1000 {
 		t.Fatalf("inputs after the result: %+v", in)
 	}
 	r, err := health.Evaluate(in, th)

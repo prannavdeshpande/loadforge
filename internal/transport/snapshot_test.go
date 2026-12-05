@@ -25,8 +25,10 @@ func validSnapshot() *Snapshot {
 	return &Snapshot{
 		RunID: "run-1", WorkerID: "w_7", Seq: 42,
 		IntervalStart: start, IntervalEnd: start.Add(time.Second),
-		IntervalNS:  int64(time.Second) + 417, // monotonic; need not match the labels
-		DispatchNS:  int64(time.Second) - 3_000,
+		IntervalNS: int64(time.Second) + 417, // monotonic; need not match the labels
+		DispatchNS: int64(time.Second) - 3_000,
+		// 1s at 3/s then the rest at 7/s: what a RATE inside it gives.
+		ExpectedMReq: 4_987, TargetMRate: 7_000,
 		Latency:     histOf(900, 2_000_000, 1_500, 60_000_000),
 		SendDelay:   histOf(10, 20, 30, 40),
 		DispatchLag: histOf(1, 2, 3, 4, 5),
@@ -61,7 +63,8 @@ func TestSnapshotRoundTripKeepsEveryField(t *testing.T) {
 			s.Unfinished = 3 // cut off while queued: counted, no latency
 		}},
 		{"no cpu reading", func(s *Snapshot) { s.CPUNS, s.CPUWindowNS = 0, 0 }},
-		{"drain only", func(s *Snapshot) { s.DispatchNS = 0 }},
+		{"drain only", func(s *Snapshot) { s.DispatchNS, s.ExpectedMReq = 0, 0 }},
+		{"huge rate", func(s *Snapshot) { s.ExpectedMReq, s.TargetMRate = 1<<50, 1<<52 }},
 		{"whole interval dispatching", func(s *Snapshot) { s.DispatchNS = s.IntervalNS }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -151,7 +154,9 @@ func TestSnapshotDecodeRejectsBadInput(t *testing.T) {
 	v2 := setVersion(dropField(fCPUNS), 2)
 	v2 = dropFieldFrom(dropFieldFrom(v2, fCPUWindowNS), fGOMAXPROCS)
 	// A version 3 payload: version 3 and no dispatch_ns.
-	v3 := setVersion(dropField(fDispatchNS), 3)
+	v3 := setVersion(dropFieldFrom(dropFieldFrom(dropField(fDispatchNS), fExpectedMReq), fTargetMRate), 3)
+	// A version 4 payload: version 4 and no expected_mreq or target_mrate.
+	v4 := setVersion(dropFieldFrom(dropField(fExpectedMReq), fTargetMRate), 4)
 	wideHist, _ := hdrhistogram.New(1, 3_600_000_000, 3).Encode(hdrhistogram.V2CompressedEncodingCookieBase)
 
 	for name, b := range map[string][]byte{
@@ -161,8 +166,14 @@ func TestSnapshotDecodeRejectsBadInput(t *testing.T) {
 		"version 2":                v2,
 		"version 2 tag on v3 body": withVersion(2),
 		"version 3":                v3,
-		"version 3 tag on v4 body": withVersion(3),
-		"unknown version":          withVersion(5),
+		"version 3 tag on v5 body": withVersion(3),
+		"version 4":                v4,
+		"version 4 tag on v5 body": withVersion(4),
+		"unknown version":          withVersion(6),
+		"no expected_mreq":         dropField(fExpectedMReq),
+		"no target_mrate":          dropField(fTargetMRate),
+		"repeated expected_mreq":   withVarint(good, fExpectedMReq, protowire.EncodeZigZag(1)),
+		"repeated target_mrate":    withVarint(good, fTargetMRate, protowire.EncodeZigZag(7_000)),
 		"no dispatch_ns":           dropField(fDispatchNS),
 		"repeated dispatch_ns":     withVarint(good, fDispatchNS, protowire.EncodeZigZag(1)),
 		"no cpu_ns":                dropField(fCPUNS),
@@ -225,6 +236,10 @@ func TestSnapshotValidateRejectsInconsistentData(t *testing.T) {
 		"negative interval_ns": func(s *Snapshot) { s.IntervalNS = -1 },
 		"negative dispatch_ns": func(s *Snapshot) { s.DispatchNS = -1 },
 		"dispatch > interval":  func(s *Snapshot) { s.DispatchNS = s.IntervalNS + 1 },
+		"negative expected":    func(s *Snapshot) { s.ExpectedMReq = -1 },
+		"expected, no window":  func(s *Snapshot) { s.DispatchNS = 0 },
+		"zero target rate":     func(s *Snapshot) { s.TargetMRate = 0 },
+		"negative target rate": func(s *Snapshot) { s.TargetMRate = -7_000 },
 		"missing histogram":    func(s *Snapshot) { s.SendDelay = nil },
 		"wrong precision":      func(s *Snapshot) { s.DispatchLag = hdrhistogram.New(1, 60_000_000, 2) },
 		"final without reason": func(s *Snapshot) { s.Final = true },

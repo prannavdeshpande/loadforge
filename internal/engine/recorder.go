@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"math"
+	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HdrHistogram/hdrhistogram-go"
@@ -33,6 +36,21 @@ type Interval struct {
 	// fraction of the target rate (design.md §4.3, §5). It is measured on
 	// the monotonic clock and never exceeds End − Start.
 	DispatchWindow time.Duration
+	// ExpectedMReq is the number of releases the schedule called for during
+	// DispatchWindow, in thousandths of a request: the integral of the
+	// schedule's rate over the window (design.md §4.2, §4.3). After the
+	// schedule's end, while the dispatcher is still releasing overdue
+	// requests, the last segment's rate continues. Intended ÷
+	// (ExpectedMReq/1000) is the achieved fraction of the target rate, and
+	// stays correct when the rate changes mid-run. The integral is taken
+	// cumulatively from t0, so the intervals' values sum exactly to the
+	// run's.
+	ExpectedMReq int64
+	// TargetMRate is the rate of the last segment the schedule held when the
+	// interval closed, in milli-requests per second, including a segment
+	// that starts later: the most recent rate the engine accepted. In a
+	// total, the last interval's.
+	TargetMRate int64
 
 	Intended   int64 // released by the dispatcher
 	OK         int64
@@ -57,6 +75,10 @@ func (iv *Interval) merge(o *Interval) {
 		}
 	}
 	iv.DispatchWindow += o.DispatchWindow
+	iv.ExpectedMReq += o.ExpectedMReq
+	if o.TargetMRate != 0 {
+		iv.TargetMRate = o.TargetMRate
+	}
 	iv.Intended += o.Intended
 	iv.OK += o.OK
 	iv.Errors += o.Errors
@@ -102,6 +124,11 @@ type recorder struct {
 	// dispatchEnd is when the dispatch window closed; zero while the
 	// dispatcher is still running.
 	dispatchEnd time.Time
+
+	// segs is the schedule: segment 0 starts at t0, each later one at its
+	// rate change. It is replaced, never modified, so the dispatcher reads
+	// it without a lock; only the engine's segMu holder writes it.
+	segs atomic.Pointer[[]Schedule]
 }
 
 func newRecorder(execShards int) *recorder {
@@ -117,11 +144,60 @@ func newRecorder(execShards int) *recorder {
 	return r
 }
 
-// start opens the first interval at t0. Nothing is recorded before start.
-func (r *recorder) start(t0 time.Time) {
+// start opens the first interval at t0 with the schedule segs, whose first
+// segment starts at t0. Nothing is recorded before start.
+func (r *recorder) start(t0 time.Time, segs []Schedule) {
 	r.rotateMu.Lock()
 	defer r.rotateMu.Unlock()
 	r.t0, r.last, r.open = t0, t0, true
+	r.segs.Store(&segs)
+}
+
+// schedule returns the current segments, nil before start.
+func (r *recorder) schedule() []Schedule {
+	if p := r.segs.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// addSegment appends a segment. Callers serialise it (Engine.segMu) and
+// check that it starts after the last one and in the future.
+func (r *recorder) addSegment(seg Schedule) {
+	old := r.schedule()
+	segs := append(append(make([]Schedule, 0, len(old)+1), old...), seg)
+	r.segs.Store(&segs)
+}
+
+// expectedMReqLocked is the integral of the schedule's rate over
+// [t0, x), in milli-requests, rounded to the nearest. The last segment is
+// open-ended.
+func (r *recorder) expectedMReqLocked(x time.Time) int64 {
+	segs := r.schedule()
+	sum := new(big.Int)
+	for k, seg := range segs {
+		lo, hi := seg.t0, x
+		if k+1 < len(segs) && segs[k+1].t0.Before(hi) {
+			hi = segs[k+1].t0
+		}
+		if lo.Before(r.t0) {
+			lo = r.t0
+		}
+		if !hi.After(lo) {
+			continue
+		}
+		// mrate is in milli-requests per second; the span in ns.
+		term := new(big.Int).SetUint64(seg.mrate)
+		sum.Add(sum, term.Mul(term, big.NewInt(int64(hi.Sub(lo)))))
+	}
+	q, m := sum.QuoRem(sum, big.NewInt(1e9), new(big.Int))
+	if m.Cmp(big.NewInt(5e8)) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	if !q.IsInt64() {
+		return math.MaxInt64
+	}
+	return q.Int64()
 }
 
 // endDispatch closes the dispatch window at end. Rotations after it count
@@ -136,6 +212,13 @@ func (r *recorder) endDispatch(end time.Time) {
 // window [t0, dispatchEnd), dispatchEnd being open-ended while the
 // dispatcher runs.
 func (r *recorder) dispatchWindowLocked(from, to time.Time) time.Duration {
+	from, to = r.clipLocked(from, to)
+	return to.Sub(from)
+}
+
+// clipLocked clips [from, to) to the dispatch window. An empty overlap
+// comes back as from == to.
+func (r *recorder) clipLocked(from, to time.Time) (time.Time, time.Time) {
 	if !r.dispatchEnd.IsZero() && r.dispatchEnd.Before(to) {
 		to = r.dispatchEnd
 	}
@@ -143,9 +226,9 @@ func (r *recorder) dispatchWindowLocked(from, to time.Time) time.Duration {
 		from = r.t0
 	}
 	if !to.After(from) {
-		return 0
+		return from, from
 	}
-	return to.Sub(from)
+	return from, to
 }
 
 // rotate closes the current interval at now and returns it. Every value
@@ -171,6 +254,12 @@ func (r *recorder) finish(now time.Time) Interval {
 }
 
 func (r *recorder) rotateLocked(now time.Time) Interval {
+	// now is read before rotateMu is taken, so a rotation that read the
+	// clock first can still get the lock last. Never let an interval end
+	// before it starts: the late one becomes empty instead.
+	if now.Before(r.last) {
+		now = r.last
+	}
 	out := newInterval()
 	out.Start, out.End = r.last, now
 	r.last = now
@@ -182,8 +271,15 @@ func (r *recorder) rotateLocked(now time.Time) Interval {
 		out.merge(s.spare)
 		s.spare.reset()
 	}
-	// After the merges: shards never carry a dispatch window.
-	out.DispatchWindow = r.dispatchWindowLocked(out.Start, out.End)
+	// After the merges: shards never carry a dispatch window or a rate.
+	from, to := r.clipLocked(out.Start, out.End)
+	out.DispatchWindow = to.Sub(from)
+	if out.DispatchWindow > 0 {
+		out.ExpectedMReq = r.expectedMReqLocked(to) - r.expectedMReqLocked(from)
+	}
+	if segs := r.schedule(); len(segs) > 0 {
+		out.TargetMRate = int64(segs[len(segs)-1].mrate) //nolint:gosec // G115: scaleRate bounds mrate to 1e15
+	}
 	r.total.merge(out)
 	return *out
 }

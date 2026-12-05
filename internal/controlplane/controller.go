@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/loadforge/loadforge/internal/engine"
 	"github.com/loadforge/loadforge/internal/runstate"
 	"github.com/loadforge/loadforge/internal/store"
 	"github.com/loadforge/loadforge/internal/transport"
@@ -177,6 +179,69 @@ func (c *Controller) RequestStop(ctx context.Context, runID string) error {
 	c.mu.Unlock()
 	if d != nil {
 		d.requestStop()
+	}
+	return nil
+}
+
+// RateRequest is the body of POST /runs/{id}/rate: the new per-worker rate.
+type RateRequest struct {
+	RatePerWorker float64 `json:"rate_per_worker"`
+}
+
+// RequestRate records a request to change a running run's per-worker rate
+// (design.md §8.5). It checks the rate against the safety limits (422) and
+// every member's calibrated capacity (422), so a rate a worker would refuse
+// is refused here rather than aborting the run; the run must be RUNNING
+// (409). The run's driver, on whichever controller holds its lease, takes
+// the request and sends RATE; whether it was sent or skipped is in the
+// run's events.
+func (c *Controller) RequestRate(ctx context.Context, runID string, req RateRequest) (int64, error) {
+	rate := req.RatePerWorker
+	if !(rate > 0) || math.IsInf(rate, 0) {
+		return 0, refuse(http.StatusBadRequest, "rate_per_worker %v must be a positive finite number", rate)
+	}
+	if _, err := engine.MilliRate(rate); err != nil {
+		return 0, refuse(http.StatusBadRequest, "rate_per_worker: %v", err)
+	}
+	run, err := c.st.GetRun(ctx, runID)
+	if err != nil {
+		return 0, err
+	}
+	if run.State != runstate.Running {
+		return 0, fmt.Errorf("%w: run %s is %s, not RUNNING", store.ErrStateConflict, runID, run.State)
+	}
+	workers, err := c.st.RunWorkers(ctx, runID)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkRateLimits(c.cfg.Limits, rate, len(workers)); err != nil {
+		return 0, err
+	}
+	for _, w := range workers {
+		if w.CapacityRPS != nil && rate > *w.CapacityRPS {
+			return 0, refuse(http.StatusUnprocessableEntity, "rate %v req/s exceeds worker %s's calibrated capacity of %v req/s", rate, w.WorkerID, *w.CapacityRPS)
+		}
+	}
+	id, err := c.st.RequestRate(ctx, runID, rate)
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	d := c.drivers[runID]
+	c.mu.Unlock()
+	if d != nil {
+		d.notifyRate()
+	}
+	return id, nil
+}
+
+// checkRateLimits applies the per-worker and total rate limits.
+func checkRateLimits(lim Limits, rate float64, workers int) error {
+	if err := lim.MaxRatePerWorker.Check(rate); err != nil {
+		return refuse(http.StatusUnprocessableEntity, "%v", err)
+	}
+	if total := rate * float64(workers); total > lim.MaxTotalRate {
+		return refuse(http.StatusUnprocessableEntity, "total rate %v req/s exceeds the limit of %v req/s", total, lim.MaxTotalRate)
 	}
 	return nil
 }

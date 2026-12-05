@@ -304,14 +304,102 @@ func TestStartRefusals(t *testing.T) {
 	expectStatus(t, h.send(h.prepare("run-1", 3, 1)), transport.StatusNack)
 }
 
-func TestRateIsNackedAsUnsupported(t *testing.T) {
-	h := newHarness(t, &memPub{})
-	expectStatus(t, h.send(h.prepare("run-1", 1, 1)), transport.StatusReady)
-	a := h.send(cmd(transport.CmdRate, "run-1", 2, 1))
-	expectStatus(t, a, transport.StatusNack)
-	if a.Detail != "unsupported" {
-		t.Errorf("detail = %q, want unsupported", a.Detail)
+func rateCmd(runID string, seq, fence uint64, rate float64, at time.Time) transport.Command {
+	c := cmd(transport.CmdRate, runID, seq, fence)
+	c.Rate = &transport.Rate{Rate: rate, EffectiveAt: at}
+	return c
+}
+
+// A RATE while running is scheduled, and the stream's expected releases
+// and target rate follow it: every snapshot carries both, and they sum to
+// what the stepped schedule called for.
+// rateHarness gives the RATE tests a dead-man timeout a host stall cannot
+// trip: they test the schedule, not the switch.
+func rateHarness(t *testing.T, mut ...func(*Config)) *harness {
+	return newHarness(t, &memPub{}, append([]func(*Config){func(c *Config) { c.DeadManTimeout = 2 * time.Second }}, mut...)...)
+}
+
+func TestRateChangesTheSchedule(t *testing.T) {
+	h := rateHarness(t)
+	expectStatus(t, h.send(h.prepare("run-1", 1, 1, func(p *transport.Prepare) { p.Rate, p.DurationMS = 100, 1000 })), transport.StatusReady)
+	h.heartbeats("run-1", 1)
+	start := cmd(transport.CmdStart, "run-1", 2, 1)
+	t0 := start.Start.StartAt
+	expectStatus(t, h.send(start), transport.StatusArmed)
+	a := h.send(rateCmd("run-1", 3, 1, 300, t0.Add(500*time.Millisecond)))
+	expectStatus(t, a, transport.StatusScheduled)
+	// A repeat gets the same ack, and changes nothing.
+	expectStatus(t, h.send(rateCmd("run-1", 3, 1, 300, t0.Add(500*time.Millisecond))), transport.StatusScheduled)
+
+	snaps := h.waitFinal(10 * time.Second)
+	checkStream(t, snaps, transport.ReasonCompleted)
+	var intended, mreq int64
+	for _, s := range snaps {
+		intended += s.Intended
+		mreq += s.ExpectedMReq
+		if s.TargetMRate != 100_000 && s.TargetMRate != 300_000 {
+			t.Errorf("seq %d: target %d mreq/s, want 100000 or 300000", s.Seq, s.TargetMRate)
+		}
 	}
+	if last := snaps[len(snaps)-1]; last.TargetMRate != 300_000 {
+		t.Errorf("final target %d mreq/s, want 300000", last.TargetMRate)
+	}
+	// 0.5s at 100/s, then 0.5s at 300/s. effective_at crosses from the
+	// wall clock to the monotonic one on receipt, so the new segment may
+	// start a few ns early or late and hold one slot more (design.md §5).
+	if intended != 50+150 && intended != 50+150+1 {
+		t.Errorf("intended %d, want 200 (or 201)", intended)
+	}
+	if r := float64(intended) / (float64(mreq) / 1000); r < 0.97 || r > 1.03 {
+		t.Errorf("intended ÷ expected = %.4f (expected %d mreq), want ≈ 1", r, mreq)
+	}
+}
+
+func TestRateRefusals(t *testing.T) {
+	h := rateHarness(t, func(c *Config) { c.CapacityRPS = 500 })
+	// Before START: not running.
+	expectStatus(t, h.send(h.prepare("run-1", 1, 2, func(p *transport.Prepare) { p.DurationMS = 5000 })), transport.StatusReady)
+	h.heartbeats("run-1", 2)
+	a := h.send(rateCmd("run-1", 2, 2, 300, time.Now().Add(time.Second)))
+	expectStatus(t, a, transport.StatusNack)
+	if a.Detail != "not running" {
+		t.Errorf("detail %q, want not running", a.Detail)
+	}
+	start := cmd(transport.CmdStart, "run-1", 3, 2)
+	t0 := start.Start.StartAt
+	expectStatus(t, h.send(start), transport.StatusArmed)
+
+	seq := uint64(4)
+	for _, tc := range []struct {
+		name   string
+		rate   float64
+		at     time.Time
+		detail string
+	}{
+		{"passed", 300, time.Now().Add(-time.Millisecond), "passed"},
+		{"before t0", 300, t0.Add(-time.Millisecond), "before start_at"},
+		{"after the end", 300, t0.Add(5 * time.Second), "end of the run"},
+		{"over the rate cap", 20_000, t0.Add(time.Second), "exceeds"},
+		{"over capacity", 600, t0.Add(time.Second), "calibrated capacity"},
+	} {
+		a := h.send(rateCmd("run-1", seq, 2, tc.rate, tc.at))
+		seq++
+		expectStatus(t, a, transport.StatusNack)
+		if !strings.Contains(a.Detail, tc.detail) {
+			t.Errorf("%s: detail %q, want it to mention %q", tc.name, a.Detail, tc.detail)
+		}
+	}
+	expectStatus(t, h.send(rateCmd("run-1", seq, 2, 300, t0.Add(2*time.Second))), transport.StatusScheduled)
+	a = h.send(rateCmd("run-1", seq+1, 2, 400, t0.Add(1500*time.Millisecond)))
+	expectStatus(t, a, transport.StatusNack)
+	if !strings.Contains(a.Detail, "previous rate change") {
+		t.Errorf("detail %q, want it to mention the previous rate change", a.Detail)
+	}
+	// Fencing: a stale token is ignored without a reply; a reused cmd_seq
+	// with another type is a violation, also without a reply.
+	h.expectSilence(rateCmd("run-1", seq+2, 1, 300, t0.Add(3*time.Second)))
+	stop := cmd(transport.CmdStop, "run-1", seq, 2)
+	h.expectSilence(stop)
 }
 
 func TestFullRunPublishesContiguousStreamAndFinalSeq(t *testing.T) {

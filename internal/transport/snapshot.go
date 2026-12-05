@@ -18,8 +18,9 @@ const SnapshotTopic = "loadforge.hdr.snapshots"
 // SnapshotVersion is the payload version written by Encode. Decode rejects
 // any other. Version 2 added the required interval_ns field; version 3 the
 // required CPU fields cpu_ns, cpu_window_ns and gomaxprocs; version 4 the
-// required dispatch_ns.
-const SnapshotVersion = 4
+// required dispatch_ns; version 5 the required expected_mreq and
+// target_mrate.
+const SnapshotVersion = 5
 
 // StopReason says why a worker's stream ended. It is set only on the final
 // snapshot.
@@ -57,8 +58,19 @@ type Snapshot struct {
 	// DispatchNS is the part of IntervalNS during which the worker's
 	// dispatcher was keeping to its schedule (engine.Interval.DispatchWindow):
 	// 0 for an interval spent only draining or before t0. The achieved ÷
-	// target rate signal is Σintended ÷ (rate × ΣDispatchNS) (design.md §5).
+	// target rate signal is Σintended ÷ (ΣExpectedMReq / 1000) (design.md §5).
 	DispatchNS int64
+	// ExpectedMReq is the number of releases the worker's schedule called
+	// for during DispatchNS, in thousandths of a request: the integral of
+	// the schedule's rate over the dispatch window (engine.Interval
+	// .ExpectedMReq). It is 0 whenever DispatchNS is. It stays correct when
+	// the rate changes mid-run (RATE, design.md §4.2).
+	ExpectedMReq int64
+	// TargetMRate is the rate of the last segment the worker's schedule held
+	// when the interval closed, in milli-requests per second: the most
+	// recent rate the worker accepted, including one that takes effect
+	// later. Always positive.
+	TargetMRate int64
 
 	Latency     *hdrhistogram.Histogram // completion − intended send time
 	SendDelay   *hdrhistogram.Histogram // execution start − intended send time
@@ -109,6 +121,15 @@ func (s *Snapshot) Validate() error {
 	}
 	if s.DispatchNS < 0 || s.DispatchNS > s.IntervalNS {
 		return fmt.Errorf("transport: snapshot dispatch_ns %d is outside [0, interval_ns %d]", s.DispatchNS, s.IntervalNS)
+	}
+	if s.ExpectedMReq < 0 {
+		return fmt.Errorf("transport: snapshot expected_mreq %d is negative", s.ExpectedMReq)
+	}
+	if s.DispatchNS == 0 && s.ExpectedMReq != 0 {
+		return fmt.Errorf("transport: snapshot expects %d mreq without a dispatch window", s.ExpectedMReq)
+	}
+	if s.TargetMRate < 1 {
+		return fmt.Errorf("transport: snapshot target_mrate %d is not positive", s.TargetMRate)
 	}
 	if s.CPUNS < 0 || s.CPUWindowNS < 0 {
 		return fmt.Errorf("transport: snapshot cpu_ns %d or cpu_window_ns %d is negative", s.CPUNS, s.CPUWindowNS)
@@ -195,10 +216,12 @@ const (
 	fCPUWindowNS   protowire.Number = 21 // monotonic time the CPU reading covers; 0 = no reading
 	fGOMAXPROCS    protowire.Number = 22 // the worker's GOMAXPROCS, ≥ 1
 	fDispatchNS    protowire.Number = 23 // monotonic dispatch window within the interval, required since version 4
+	fExpectedMReq  protowire.Number = 24 // expected releases × 1000 over the dispatch window, required since version 5
+	fTargetMRate   protowire.Number = 25 // the schedule's latest rate × 1000, required since version 5
 )
 
 // lastKnownField is the highest field number this version defines.
-const lastKnownField = fDispatchNS
+const lastKnownField = fTargetMRate
 
 // EncodeSnapshot validates s and serialises it.
 func EncodeSnapshot(s *Snapshot) ([]byte, error) {
@@ -226,6 +249,8 @@ func EncodeSnapshot(s *Snapshot) ([]byte, error) {
 	sint(fCPUWindowNS, s.CPUWindowNS)
 	sint(fGOMAXPROCS, s.GOMAXPROCS)
 	sint(fDispatchNS, s.DispatchNS)
+	sint(fExpectedMReq, s.ExpectedMReq)
+	sint(fTargetMRate, s.TargetMRate)
 	for _, h := range []struct {
 		n protowire.Number
 		h *hdrhistogram.Histogram
@@ -338,6 +363,10 @@ func DecodeSnapshot(b []byte) (*Snapshot, error) {
 			s.GOMAXPROCS, err = sint64(num, typ, v)
 		case fDispatchNS:
 			s.DispatchNS, err = sint64(num, typ, v)
+		case fExpectedMReq:
+			s.ExpectedMReq, err = sint64(num, typ, v)
+		case fTargetMRate:
+			s.TargetMRate, err = sint64(num, typ, v)
 		}
 		if err != nil {
 			return nil, err
@@ -357,6 +386,9 @@ func DecodeSnapshot(b []byte) (*Snapshot, error) {
 	}
 	if !seen[fDispatchNS] {
 		return nil, errors.New("transport: snapshot dispatch_ns is missing")
+	}
+	if !seen[fExpectedMReq] || !seen[fTargetMRate] {
+		return nil, errors.New("transport: snapshot expected_mreq or target_mrate is missing")
 	}
 	s.IntervalStart, s.IntervalEnd = time.Unix(0, start), time.Unix(0, end)
 	if err := s.Validate(); err != nil {

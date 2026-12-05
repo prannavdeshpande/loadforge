@@ -265,10 +265,15 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 	if dispatch == nil && total.N > 0 {
 		log.Printf("aggregator: run %s: dispatch window unmeasured: a snapshot predates version 4", runID)
 	}
+	expectedMReq := total.ExpectedMReq()
+	if expectedMReq == nil && total.N > 0 {
+		log.Printf("aggregator: run %s: expected releases unmeasured: a snapshot predates version 5", runID)
+	}
 	return store.ResultRow{
 		CPUP95Pct:         cpuP95,
 		CPUSamples:        cpuSamples,
 		DispatchNSTotal:   dispatch,
+		ExpectedMReqTotal: expectedMReq,
 		RunID:             runID,
 		ExpectedSnapshots: want,
 		ReceivedSnapshots: received,

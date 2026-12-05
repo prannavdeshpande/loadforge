@@ -70,6 +70,9 @@ type driver struct {
 
 	stopReq  chan struct{}
 	stopOnce sync.Once
+	// rateReq is signalled when a rate request for this run is made on
+	// this controller; requests made elsewhere are found by polling.
+	rateReq  chan struct{}
 	liveness atomic.Bool // check members' heartbeats
 	done     chan struct{}
 }
@@ -81,10 +84,18 @@ func newDriver(parent context.Context, c *Controller, run store.Run, members []s
 	d := &driver{
 		c: c, cfg: c.cfg, runID: run.ID, fence: fence, members: members, prep: prep, keeper: keeper,
 		state: run.State, cancel: cancel,
-		stopReq: make(chan struct{}), done: make(chan struct{}),
+		stopReq: make(chan struct{}), rateReq: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	d.hb = newHeartbeater(c, run.ID, fence, keeper)
 	return d, rctx
+}
+
+// notifyRate tells the driver a rate request is pending; it never blocks.
+func (d *driver) notifyRate() {
+	select {
+	case d.rateReq <- struct{}{}:
+	default:
+	}
 }
 
 // requestStop asks the driver to stop the run; it is safe to call often.
@@ -348,22 +359,116 @@ func (d *driver) start(ctx, rctx context.Context) (time.Time, error) {
 
 // waitRunning waits for the run's end on the monotonic clock or a stop
 // request, and says which.
+// Meanwhile it applies rate requests (POST /runs/{id}/rate), oldest first.
 func (d *driver) waitRunning(ctx, rctx context.Context, end time.Time) (string, error) {
 	t := time.NewTimer(time.Until(end))
 	defer t.Stop()
-	select {
-	case <-t.C:
-		return "duration elapsed", nil
-	case <-d.stopReq:
-		if err := d.write(ctx, func(ctx context.Context) error {
-			return d.c.st.AppendEvent(ctx, d.runID, d.fence, store.Event{Kind: store.EventStopRequested})
-		}); err != nil {
+	poll := time.NewTicker(d.cfg.StopPoll)
+	defer poll.Stop()
+	for {
+		select {
+		case <-t.C:
+			return "duration elapsed", nil
+		case <-d.stopReq:
+			if err := d.write(ctx, func(ctx context.Context) error {
+				return d.c.st.AppendEvent(ctx, d.runID, d.fence, store.Event{Kind: store.EventStopRequested})
+			}); err != nil {
+				return "", err
+			}
+			return "stop requested", nil
+		case <-rctx.Done():
+			return "", context.Cause(rctx)
+		case <-d.rateReq:
+		case <-poll.C:
+		}
+		if err := d.applyRateRequests(ctx, rctx, end); err != nil {
 			return "", err
 		}
-		return "stop requested", nil
-	case <-rctx.Done():
-		return "", context.Cause(rctx)
 	}
+}
+
+// applyRateRequests sends a RATE for each pending rate request, oldest
+// first, until none is left, a stop is requested or the run is too close
+// to its end (design.md §6.1, §8.1). A request that cannot be applied is
+// skipped with its reason, never sent late.
+func (d *driver) applyRateRequests(ctx, rctx context.Context, end time.Time) error {
+	for !d.stopRequested() {
+		var req *store.RateRequest
+		if err := d.read(ctx, func(ctx context.Context) (err error) { req, err = d.c.st.PendingRateRequest(ctx, d.runID); return }); err != nil {
+			return err
+		}
+		if req == nil {
+			return nil
+		}
+		// Every member converts effective_at to its own monotonic clock;
+		// RateAckMargin before the end leaves room for their clock offsets.
+		effMono := time.Now().Add(d.cfg.RateLead)
+		reason := ""
+		if !effMono.Add(d.cfg.RateAckMargin).Before(end) {
+			reason = "too close to the end of the run"
+		} else if err := checkRateLimits(d.cfg.Limits, req.RatePerWorker, len(d.members)); err != nil {
+			reason = err.Error()
+		}
+		if reason != "" {
+			if err := d.write(ctx, func(ctx context.Context) error {
+				return d.c.st.SkipRateRequest(ctx, d.runID, d.fence, req.ID, reason)
+			}); err != nil {
+				return err
+			}
+			log.Printf("controlplane: run %s: rate request %d (%v req/s) skipped: %s", d.runID, req.ID, req.RatePerWorker, reason)
+			continue
+		}
+		if err := d.sendRate(ctx, rctx, req, effMono); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sendRate sends one RATE to every member and waits for every ack by
+// effective_at − RateAckMargin. A NACK, a missing ack or an ack with
+// another status aborts the run: some workers on the new rate and some on
+// the old would be a mixed schedule (CLAUDE.md rule 4).
+func (d *driver) sendRate(ctx, rctx context.Context, req *store.RateRequest, effMono time.Time) error {
+	seq, err := d.newCommand(ctx, transport.CmdRate)
+	if err != nil {
+		return err
+	}
+	// effective_at is a wall-clock instant derived from one reading of
+	// both clocks, like start_at; Round(0) would drop the monotonic one.
+	if err := d.write(ctx, func(ctx context.Context) error {
+		return d.c.st.TakeRateRequest(ctx, d.runID, d.fence, store.RateChange{
+			RequestID: req.ID, RatePerWorker: req.RatePerWorker, EffectiveAt: effMono.Round(0).UTC(), CmdSeq: seq})
+	}); err != nil {
+		return err
+	}
+	ackBy := effMono.Add(-d.cfg.RateAckMargin)
+	cmd := transport.Command{Type: transport.CmdRate, RunID: d.runID, CmdSeq: seq, FenceToken: d.fence,
+		Deadline: ackBy, Rate: &transport.Rate{Rate: req.RatePerWorker, EffectiveAt: effMono}}
+	var stop error
+	res, err := fanout(rctx, d.c.nc, d.cfg, cmd, d.members, ackBy, func(a transport.Ack) bool {
+		switch a.Status {
+		case transport.StatusScheduled, transport.StatusNack:
+			if werr := d.logAck(ctx, a); werr != nil {
+				stop = werr
+			} else if a.Status == transport.StatusNack {
+				stop = aborting("worker %s refused RATE %v req/s: %s", a.WorkerID, req.RatePerWorker, a.Detail)
+			}
+		default:
+			stop = d.violation(ctx, a, "RATE acked with status %q", a.Status)
+		}
+		return stop != nil
+	})
+	switch {
+	case stop != nil:
+		return stop
+	case err != nil:
+		return err
+	case len(res.missing) > 0:
+		return aborting("%s", describeMissing(transport.CmdRate, res.missing, d.cfg.RateLead-d.cfg.RateAckMargin))
+	}
+	log.Printf("controlplane: run %s: rate %v req/s per worker from %s (cmd_seq %d)", d.runID, req.RatePerWorker, effMono.UTC().Format(time.RFC3339Nano), seq)
+	return nil
 }
 
 // sendStop sends STOP to every member except skip and records the acks.

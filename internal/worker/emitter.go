@@ -232,6 +232,7 @@ func (e *Emitter) emit(ctx context.Context, iv engine.Interval, reason transport
 	snap := toSnapshot(e.runID, e.workerID, seq, iv, reason)
 	snap.IntervalNS = length
 	snap.DispatchNS = int64(iv.DispatchWindow)
+	snap.ExpectedMReq, snap.TargetMRate = iv.ExpectedMReq, iv.TargetMRate
 	snap.CPUNS, snap.CPUWindowNS, snap.GOMAXPROCS = cpu.cpu, cpu.window, e.gomaxprocs
 	value, err := transport.EncodeSnapshot(snap)
 	if err != nil {
