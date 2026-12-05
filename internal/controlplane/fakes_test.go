@@ -31,13 +31,25 @@ type fakeStore struct {
 	// reasonOverride replaces a worker's stored final reason (tests).
 	reasonOverride map[string]map[string]transport.StopReason
 	writes         []writeRecord
+	// finalRates is each worker's final snapshot target_mrate, by run.
+	finalRates map[string]map[string]int64
+	// rateOverride replaces a worker's final target_mrate (tests).
+	rateOverride map[string]map[string]int64
 }
 
 type fakeRun struct {
-	run     store.Run
-	workers []store.RunWorker
-	events  []store.StoredEvent
-	stopAt  time.Time
+	run      store.Run
+	workers  []store.RunWorker
+	events   []store.StoredEvent
+	stopAt   time.Time
+	rateReqs []*fakeRateReq
+}
+
+type fakeRateReq struct {
+	store.RateRequest
+	taken   bool
+	cmdSeq  uint64
+	skipped string
 }
 
 // writeRecord is one guarded write attempt and whether it was accepted.
@@ -51,7 +63,8 @@ type writeRecord struct {
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{runs: map[string]*fakeRun{}, results: map[string]store.ResultRow{}, progress: map[string]store.Progress{},
-		reasons: map[string]map[string]transport.StopReason{}, reasonOverride: map[string]map[string]transport.StopReason{}}
+		reasons: map[string]map[string]transport.StopReason{}, reasonOverride: map[string]map[string]transport.StopReason{},
+		finalRates: map[string]map[string]int64{}, rateOverride: map[string]map[string]int64{}}
 }
 
 var _ Store = (*fakeStore)(nil)
@@ -162,6 +175,72 @@ func (s *fakeStore) Transition(_ context.Context, t store.Transition) error {
 func (s *fakeStore) AppendEvent(_ context.Context, runID string, token uint64, e store.Event) error {
 	return s.guarded("event "+e.Kind, runID, token, func(fr *fakeRun) error {
 		s.appendLocked(fr, token, e, "", "")
+		return nil
+	})
+}
+
+// RequestRate mirrors store.RequestRate: unfenced, RUNNING runs only.
+func (s *fakeStore) RequestRate(_ context.Context, runID string, rate float64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fr, ok := s.runs[runID]
+	if !ok {
+		return 0, fmt.Errorf("%w: run %s", store.ErrNotFound, runID)
+	}
+	if fr.run.State != runstate.Running {
+		return 0, fmt.Errorf("%w: run %s is %s", store.ErrStateConflict, runID, fr.run.State)
+	}
+	id := int64(len(fr.rateReqs) + 1)
+	fr.rateReqs = append(fr.rateReqs, &fakeRateReq{RateRequest: store.RateRequest{ID: id, RunID: runID, RatePerWorker: rate, RequestedAt: time.Now()}})
+	return id, nil
+}
+
+func (s *fakeStore) PendingRateRequest(_ context.Context, runID string) (*store.RateRequest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fr, ok := s.runs[runID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	for _, r := range fr.rateReqs {
+		if !r.taken {
+			req := r.RateRequest
+			return &req, nil
+		}
+	}
+	return nil, nil
+}
+
+func (fr *fakeRun) takeRate(id int64) (*fakeRateReq, error) {
+	for _, r := range fr.rateReqs {
+		if r.ID == id && !r.taken {
+			r.taken = true
+			return r, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: rate request %d is not pending", store.ErrStateConflict, id)
+}
+
+func (s *fakeStore) TakeRateRequest(_ context.Context, runID string, token uint64, rc store.RateChange) error {
+	return s.guarded("take rate", runID, token, func(fr *fakeRun) error {
+		r, err := fr.takeRate(rc.RequestID)
+		if err != nil {
+			return err
+		}
+		r.cmdSeq = rc.CmdSeq
+		s.appendLocked(fr, token, store.Event{Kind: store.EventRateChange, CmdSeq: rc.CmdSeq, Detail: mustJSON(rc)}, "", "")
+		return nil
+	})
+}
+
+func (s *fakeStore) SkipRateRequest(_ context.Context, runID string, token uint64, id int64, reason string) error {
+	return s.guarded("skip rate", runID, token, func(fr *fakeRun) error {
+		r, err := fr.takeRate(id)
+		if err != nil {
+			return err
+		}
+		r.skipped = reason
+		s.appendLocked(fr, token, store.Event{Kind: store.EventRateSkipped, Detail: mustJSON(map[string]any{"request_id": id, "reason": reason})}, "", "")
 		return nil
 	})
 }
@@ -355,7 +434,26 @@ func (s *fakeStore) VerdictInputs(_ context.Context, runID string) (health.Input
 	if err := json.Unmarshal(fr.run.Config, &cfg); err != nil {
 		return health.Inputs{}, health.Thresholds{}, err
 	}
-	in := health.Inputs{Aborted: fr.run.State == runstate.Aborted, Workers: len(fr.workers), TargetRatePerWorker: cfg.Rate}
+	in := health.Inputs{Aborted: fr.run.State == runstate.Aborted, Workers: len(fr.workers)}
+	commanded := cfg.Rate
+	for _, e := range fr.events {
+		if e.Kind == store.EventRateChange {
+			var rc store.RateChange
+			if err := json.Unmarshal(e.Detail, &rc); err != nil {
+				return health.Inputs{}, health.Thresholds{}, err
+			}
+			commanded = rc.RatePerWorker
+		}
+	}
+	want, err := engine.MilliRate(commanded)
+	if err != nil {
+		return health.Inputs{}, health.Thresholds{}, err
+	}
+	for _, w := range fr.workers {
+		if m, ok := s.finalRates[runID][w.WorkerID]; ok && m != want {
+			in.TargetRateMismatches = append(in.TargetRateMismatches, w.WorkerID)
+		}
+	}
 	for _, w := range fr.workers {
 		in.ClockOffsetsNS = append(in.ClockOffsetsNS, w.ClockOffsetNS)
 		in.ClockOffsetErrsNS = append(in.ClockOffsetErrsNS, w.ClockOffsetErrNS)
@@ -368,6 +466,10 @@ func (s *fakeStore) VerdictInputs(_ context.Context, runID string) (health.Input
 		in.Intended, in.Dropped = res.Intended, res.Dropped
 		in.ExpectedSnapshots, in.ReceivedSnapshots = res.ExpectedSnapshots, res.ReceivedSnapshots
 		in.DispatchWindowNS = res.DispatchNSTotal
+		if res.ExpectedMReqTotal != nil {
+			e := float64(*res.ExpectedMReqTotal) / 1000
+			in.ExpectedReleases = &e
+		}
 		if res.Intended > 0 {
 			lag := res.LagP99
 			in.LagP99US = &lag
@@ -626,8 +728,9 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 	}
 	lat, lag := engine.NewHistogram(), engine.NewHistogram()
 	res := store.ResultRow{RunID: runID}
-	var dispatchNS int64
+	var dispatchNS, expectedMReq int64
 	reasons := map[string]transport.StopReason{}
+	rates := map[string]int64{}
 	for _, w := range workers {
 		if w.FinalSeq != nil {
 			res.ExpectedSnapshots += seqCount(*w.FinalSeq)
@@ -643,6 +746,7 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 			lag.Merge(x.DispatchLag)
 			res.IntervalNSTotal += x.IntervalNS
 			dispatchNS += x.DispatchNS
+			expectedMReq += x.ExpectedMReq
 			res.Intended += x.Intended
 			res.OK += x.OK
 			res.Err += x.Errors
@@ -652,17 +756,25 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 			res.Clamped += x.Clamped
 			if x.Final {
 				reasons[w.WorkerID] = x.Reason
+				rates[w.WorkerID] = x.TargetMRate
 			}
 		}
 	}
 	res.ReceivedSnapshots = min(res.ReceivedSnapshots, res.ExpectedSnapshots)
 	if res.ReceivedSnapshots > 0 {
 		res.DispatchNSTotal = &dispatchNS
+		res.ExpectedMReqTotal = &expectedMReq
 	}
 	res.P50, res.P90, res.P99 = lat.ValueAtQuantile(50), lat.ValueAtQuantile(90), lat.ValueAtQuantile(99)
 	res.P999, res.Max, res.LagP99 = lat.ValueAtQuantile(99.9), lat.Max(), lag.ValueAtQuantile(99)
 	a.st.mu.Lock()
 	a.st.results[runID] = res
 	a.st.reasons[runID] = reasons
+	for w, m := range a.st.rateOverride[runID] {
+		if _, ok := rates[w]; ok {
+			rates[w] = m
+		}
+	}
+	a.st.finalRates[runID] = rates
 	a.st.mu.Unlock()
 }

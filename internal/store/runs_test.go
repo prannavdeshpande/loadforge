@@ -83,6 +83,30 @@ func TestAckAndRowShapeCheckedBeforeWriting(t *testing.T) {
 	if _, err := s.InsertSnapshot(ctx, SnapshotRow{RunID: "r1", WorkerID: "w1", Hists: h, CPU: cpu, IntervalNS: 10, DispatchNS: &over}); err == nil {
 		t.Error("snapshot with dispatch_ns beyond its interval accepted")
 	}
+	win, zero, mreq, rate := int64(10), int64(0), int64(5), int64(1000)
+	ok := SnapshotRow{RunID: "r1", WorkerID: "w1", Hists: h, CPU: cpu, IntervalNS: 10, DispatchNS: &win, ExpectedMReq: &mreq, TargetMRate: &rate}
+	for name, mut := range map[string]func(*SnapshotRow){
+		"no expected_mreq":             func(r *SnapshotRow) { r.ExpectedMReq = nil },
+		"negative expected_mreq":       func(r *SnapshotRow) { neg := int64(-1); r.ExpectedMReq = &neg },
+		"expected_mreq with no window": func(r *SnapshotRow) { r.DispatchNS = &zero },
+		"no target_mrate":              func(r *SnapshotRow) { r.TargetMRate = nil },
+		"zero target_mrate":            func(r *SnapshotRow) { r.TargetMRate = &zero },
+	} {
+		r := ok
+		mut(&r)
+		if _, err := s.InsertSnapshot(ctx, r); err == nil {
+			t.Errorf("snapshot with %s accepted", name)
+		}
+	}
+	if _, err := s.RequestRate(ctx, "r1", 0); err == nil {
+		t.Error("rate request for rate 0 accepted")
+	}
+	if err := s.TakeRateRequest(ctx, "r1", 1, RateChange{RequestID: 1, RatePerWorker: 10}); err == nil {
+		t.Error("rate change without cmd_seq or effective_at accepted")
+	}
+	if err := s.SkipRateRequest(ctx, "r1", 1, 1, ""); err == nil {
+		t.Error("skipping a rate request without a reason accepted")
+	}
 	p95 := 40.0
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "r1", Hists: h, CPUP95Pct: &p95}); err == nil {
 		t.Error("result with a CPU p95 from no samples accepted")

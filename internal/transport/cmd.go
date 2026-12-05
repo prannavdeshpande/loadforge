@@ -98,7 +98,9 @@ type Start struct {
 	StartAt time.Time `json:"start_at"`
 }
 
-// Rate restarts the schedule at EffectiveAt with a new rate.
+// Rate restarts the schedule at EffectiveAt with a new per-worker rate:
+// requests intended before it keep their times, and from it the schedule is
+// EffectiveAt + j/Rate (design.md §4.2, §6.1).
 type Rate struct {
 	Rate        float64   `json:"rate"`
 	EffectiveAt time.Time `json:"effective_at"`
@@ -189,10 +191,11 @@ func positive(f float64) bool { return f > 0 && !math.IsInf(f, 0) && !math.IsNaN
 type AckStatus string
 
 const (
-	StatusReady   AckStatus = "ready"   // PREPARE accepted
-	StatusArmed   AckStatus = "armed"   // START accepted; t0 = start_at
-	StatusStopped AckStatus = "stopped" // STOP done; FinalSeq is set
-	StatusNack    AckStatus = "nack"    // refused; Detail says why
+	StatusReady     AckStatus = "ready"     // PREPARE accepted
+	StatusArmed     AckStatus = "armed"     // START accepted; t0 = start_at
+	StatusScheduled AckStatus = "scheduled" // RATE accepted; the new rate starts at effective_at
+	StatusStopped   AckStatus = "stopped"   // STOP done; FinalSeq is set
+	StatusNack      AckStatus = "nack"      // refused; Detail says why
 )
 
 // Ack is a worker's reply to a command.

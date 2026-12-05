@@ -115,7 +115,7 @@ func TestEmitterUnstartedRunHasNoCPUReading(t *testing.T) {
 	cpu := &fakeCPU{percent: 40, procs: 2}
 	em := cpuEmitter(pub, cpu)
 	now := time.Now()
-	if _, err := em.Finish(context.Background(), engine.Interval{Start: now, End: now}, transport.ReasonStop); err != nil {
+	if _, err := em.Finish(context.Background(), engine.Interval{Start: now, End: now, TargetMRate: 1000}, transport.ReasonStop); err != nil {
 		t.Fatal(err)
 	}
 	s := pub.delivered()

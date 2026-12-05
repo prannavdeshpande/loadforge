@@ -41,7 +41,8 @@ func TestHistogramRangeAndClamp(t *testing.T) {
 func TestRotateLosesNothingUnderConcurrency(t *testing.T) {
 	const writers, perWriter = 8, 20_000
 	r := newRecorder(4)
-	r.start(time.Now())
+	now := time.Now()
+	r.start(now, []Schedule{{t0: now, mrate: 1000}})
 
 	var (
 		wg      sync.WaitGroup
@@ -79,5 +80,20 @@ func TestRotateLosesNothingUnderConcurrency(t *testing.T) {
 	tot := r.totals()
 	if tot.Latency.TotalCount() != writers*perWriter || tot.OK != writers*perWriter {
 		t.Errorf("totals: count=%d ok=%d, want %d", tot.Latency.TotalCount(), tot.OK, writers*perWriter)
+	}
+}
+
+// A rotation that reads the clock before finish but takes the lock after
+// it must not produce an interval that ends before it starts.
+func TestRotationReadingClockEarlyNeverGoesBackwards(t *testing.T) {
+	r := newRecorder(1)
+	t0 := time.Now()
+	r.start(t0, []Schedule{{t0: t0, mrate: 1000}})
+	if _, ok := r.rotate(t0.Add(200 * time.Millisecond)); !ok {
+		t.Fatal("rotate reported nothing")
+	}
+	iv := r.finish(t0.Add(100 * time.Millisecond)) // read before the rotation above
+	if iv.End.Before(iv.Start) {
+		t.Errorf("final interval runs backwards: %v", iv.End.Sub(iv.Start))
 	}
 }

@@ -29,6 +29,10 @@ type Store interface {
 	MarkWorkerLost(ctx context.Context, runID string, fenceToken uint64, workerID string, detail json.RawMessage) error
 	RequestFinalize(ctx context.Context, runID string, fenceToken uint64) error
 	RequestStop(ctx context.Context, runID string) error
+	RequestRate(ctx context.Context, runID string, rate float64) (int64, error)
+	PendingRateRequest(ctx context.Context, runID string) (*store.RateRequest, error)
+	TakeRateRequest(ctx context.Context, runID string, fenceToken uint64, rc store.RateChange) error
+	SkipRateRequest(ctx context.Context, runID string, fenceToken uint64, requestID int64, reason string) error
 	MaxCmdSeq(ctx context.Context, runID string) (uint64, error)
 	FinalReasons(ctx context.Context, runID string) (map[string]transport.StopReason, error)
 	RunWorkers(ctx context.Context, runID string) ([]store.RunWorker, error)

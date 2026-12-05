@@ -239,7 +239,7 @@ func TestIntegrationPipeline(t *testing.T) {
 	}
 
 	for seq := uint64(0); seq < 3; seq++ {
-		publish(t, pub, snap(run, "w1", seq, 1000, 2000, 3000), snap(run, "w2", seq, 1500, 2500, 400_000))
+		publish(t, pub, atRate3(snap(run, "w1", seq, 1000, 2000, 3000)), atRate3(snap(run, "w2", seq, 1500, 2500, 400_000)))
 	}
 	// Progress is cached while the run is merged, marked provisional. Wait
 	// for all six snapshots, not just three seconds: a second exists as
@@ -255,7 +255,7 @@ func TestIntegrationPipeline(t *testing.T) {
 
 	// Each final snapshot released one request, a third of a second at the
 	// run's 3 req/s, so the run kept exactly to its schedule.
-	lastW1, lastW2 := final(snap(run, "w1", 3, 1000)), final(snap(run, "w2", 3, 2000))
+	lastW1, lastW2 := final(atRate3(snap(run, "w1", 3, 1000))), final(atRate3(snap(run, "w2", 3, 2000)))
 	lastW1.DispatchNS, lastW2.DispatchNS = int64(time.Second/3), int64(time.Second/3)
 	publish(t, pub, lastW1, lastW2)
 	stopRun(t, st, run, tok, map[string]uint64{"w1": 3, "w2": 3})
@@ -267,6 +267,10 @@ func TestIntegrationPipeline(t *testing.T) {
 	}
 	if want := int64(6*time.Second + 2*(time.Second/3)); res.DispatchNSTotal == nil || *res.DispatchNSTotal != want {
 		t.Errorf("dispatch_ns_total = %v, want %d", res.DispatchNSTotal, want)
+	}
+	// Every snapshot's schedule called for exactly what it released.
+	if res.ExpectedMReqTotal == nil || *res.ExpectedMReqTotal != 20_000 {
+		t.Errorf("expected_mreq_total = %v, want 20000", res.ExpectedMReqTotal)
 	}
 	if res.Max < 400_000 || res.P50 < 1500 || res.P50 > 2600 {
 		t.Errorf("percentiles = %+v", res.Percentiles)
@@ -446,4 +450,12 @@ func TestIntegrationRedisDownDoesNotBlockResults(t *testing.T) {
 	if res := waitResult(t, st, run, liveWait); res.ReceivedSnapshots != 2 {
 		t.Errorf("result = %+v", res)
 	}
+}
+
+// atRate3 makes s report the pipeline run's configured 3 req/s as its
+// schedule rate: the verdict checks every final snapshot's target_mrate
+// against the commanded rate (design.md §5).
+func atRate3(s *transport.Snapshot) *transport.Snapshot {
+	s.TargetMRate = 3_000
+	return s
 }

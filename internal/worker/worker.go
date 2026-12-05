@@ -107,6 +107,14 @@ type run struct {
 	// START ack can report any wall-clock step since then.
 	probeWall, probeMono time.Time
 
+	// The schedule, for checking RATE (design.md §6.1): the run's length
+	// and configured rate from PREPARE, t0 on the monotonic clock from
+	// START, and the monotonic effective time of the last accepted RATE.
+	duration   time.Duration
+	mrate      int64 // configured rate, milli-requests per second
+	t0         time.Time
+	lastRateAt time.Time
+
 	waiters  []waiter // STOPs to answer once done
 	finalSeq uint64
 	finalErr error // the final snapshot was not delivered
@@ -319,7 +327,7 @@ func (w *Worker) handle(msg *nats.Msg) {
 	case transport.CmdStart:
 		w.start(msg, r, &c)
 	case transport.CmdRate:
-		w.reply(msg, r, &c, w.nack(&c, "unsupported"))
+		w.rate(msg, r, &c)
 	case transport.CmdStop:
 		w.stop(msg, r, &c)
 	}
@@ -327,11 +335,8 @@ func (w *Worker) handle(msg *nats.Msg) {
 
 // engineConfig checks a PREPARE against this worker's limits.
 func (w *Worker) engineConfig(p *transport.Prepare) (engine.Config, error) {
-	if err := w.cfg.RateCap.Check(p.Rate); err != nil {
+	if err := w.checkRate(p.Rate); err != nil {
 		return engine.Config{}, err
-	}
-	if c := w.cfg.CapacityRPS; c > 0 && p.Rate > c {
-		return engine.Config{}, fmt.Errorf("rate %v req/s exceeds this worker's calibrated capacity of %v req/s", p.Rate, c)
 	}
 	cfg := engine.Config{
 		Rate:           p.Rate,
@@ -343,6 +348,18 @@ func (w *Worker) engineConfig(p *transport.Prepare) (engine.Config, error) {
 		Sleeper:        w.cfg.Sleeper,
 	}
 	return cfg, cfg.Validate()
+}
+
+// checkRate checks a per-worker rate, from PREPARE or RATE, against this
+// worker's rate cap and calibrated capacity.
+func (w *Worker) checkRate(rate float64) error {
+	if err := w.cfg.RateCap.Check(rate); err != nil {
+		return err
+	}
+	if c := w.cfg.CapacityRPS; c > 0 && rate > c {
+		return fmt.Errorf("rate %v req/s exceeds this worker's calibrated capacity of %v req/s", rate, c)
+	}
+	return nil
 }
 
 // warmUpFor opens the warm connections for a PREPARE this worker would
@@ -418,6 +435,8 @@ func (w *Worker) prepare(msg *nats.Msg, r *run, c *transport.Command, warm *warm
 		return refuse(fmt.Sprintf("subscribe to heartbeats: %v", err))
 	}
 	r.eng, r.httpTr, r.warm, r.deadman, r.hbSub = eng, tr, warm, dm, sub
+	r.duration = cfg.Duration
+	r.mrate, _ = engine.MilliRate(cfg.Rate) // validated by engine.New
 	r.phase = phasePrepared
 	w.active = r
 	log.Printf("worker %s: run %s prepared, %d warm connections to %s", w.cfg.ID, r.id, warm.size(), warm.addr)
@@ -445,6 +464,7 @@ func (w *Worker) start(msg *nats.Msg, r *run, c *transport.Command) {
 		return
 	}
 	t0 := mono.Add(d)
+	r.t0 = t0
 	r.phase = phaseRunning
 	go w.execute(r, t0)
 	armed := w.ack(c, transport.StatusArmed)
@@ -456,6 +476,44 @@ func (w *Worker) start(msg *nats.Msg, r *run, c *transport.Command) {
 		armed.ClockStepNS = &step
 	}
 	w.reply(msg, r, c, armed)
+}
+
+// rate schedules a rate change (design.md §6.1). effective_at is turned
+// into a monotonic time once, on receipt, as START's barrier is. The change
+// must fall inside the run's schedule, after any earlier one, and in the
+// future, so no request already released or due is moved; anything else
+// is NACKed, and the controller aborts the run.
+func (w *Worker) rate(msg *nats.Msg, r *run, c *transport.Command) {
+	refuse := func(format string, args ...any) { w.reply(msg, r, c, w.nack(c, fmt.Sprintf(format, args...))) }
+	if r.phase != phaseRunning {
+		refuse("not running")
+		return
+	}
+	if err := w.checkRate(c.Rate.Rate); err != nil {
+		refuse("%v", err)
+		return
+	}
+	mono := time.Now()
+	wall := w.cfg.Now().Round(0)
+	d := c.Rate.EffectiveAt.Sub(wall)
+	switch at := mono.Add(d); {
+	case d <= 0:
+		refuse("effective_at passed %v ago", -d)
+	case !at.After(r.t0):
+		refuse("effective_at is %v before start_at", r.t0.Sub(at))
+	case !at.Before(r.t0.Add(r.duration)):
+		refuse("effective_at is at or after the end of the run")
+	case !r.lastRateAt.IsZero() && !at.After(r.lastRateAt):
+		refuse("effective_at is not after the previous rate change")
+	default:
+		if err := r.eng.SetRate(c.Rate.Rate, at); err != nil {
+			refuse("%v", err)
+			return
+		}
+		r.lastRateAt = at
+		log.Printf("worker %s: run %s: rate %v req/s from t0+%v", w.cfg.ID, r.id, c.Rate.Rate, at.Sub(r.t0))
+		w.reply(msg, r, c, w.ack(c, transport.StatusScheduled))
+	}
 }
 
 // handleClock answers a clock probe for a prepared run with this worker's
@@ -571,7 +629,7 @@ func (w *Worker) finishUnstarted(ctx context.Context, r *run) {
 	w.mu.Lock()
 	reason := r.reason
 	w.mu.Unlock()
-	seq, err := em.Finish(ctx, engine.Interval{Start: now, End: now}, reason)
+	seq, err := em.Finish(ctx, engine.Interval{Start: now, End: now, TargetMRate: r.mrate}, reason)
 	w.finish(r, seq, err)
 }
 

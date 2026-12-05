@@ -133,8 +133,13 @@ func TestMergedResultCarriesTheStall(t *testing.T) {
 	if w := time.Duration(*res.DispatchNSTotal); w < 8*time.Second-20*time.Millisecond || w > 8*time.Second+50*time.Millisecond {
 		t.Errorf("dispatch windows sum to %v, want ≈ 8s (two workers × 4s)", w)
 	}
-	if r := float64(res.Intended) / (100 * time.Duration(*res.DispatchNSTotal).Seconds()); r < 0.99 {
-		t.Errorf("achieved ÷ target = %.4f, want ≥ 0.99: the server stall was charged to the generator", r)
+	// The verdict's denominator: what the schedules called for over those
+	// windows, ≈ 800 releases.
+	if res.ExpectedMReqTotal == nil {
+		t.Fatal("expected releases unmeasured: every snapshot carried them")
+	}
+	if r := float64(res.Intended) / (float64(*res.ExpectedMReqTotal) / 1000); r < 0.99 || r > 1.01 {
+		t.Errorf("achieved ÷ target = %.4f (expected %d mreq), want ≈ 1: the server stall was charged to the generator", r, *res.ExpectedMReqTotal)
 	}
 
 	// The slow completions land in the second that holds ~3.5s, merged

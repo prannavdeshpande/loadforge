@@ -1,6 +1,6 @@
 # LoadForge design
 
-Status: Phase 4 (control plane), every verdict signal measured (worker CPU, clock offset, dispatch window) · Last updated: 2026-12-02
+Status: Phase 4 (control plane), every verdict signal measured (worker CPU, clock offset, dispatch window), mid-run RATE changes with snapshot version 5 · Last updated: 2026-12-03
 
 ## 1. Goals and non-goals
 
@@ -52,12 +52,13 @@ Postgres holds everything that has to be durable or auditable:
 | Table | Purpose |
 |---|---|
 | `runs` | Run config, current state, `fence_token`, verdict, `finalize_requested`, `stop_requested_at` (migration 0002, §8.5) |
-| `run_events` | Append-only log of state transitions, commands (logged before they are sent, §3.3), acks, stop requests and recoveries |
+| `run_events` | Append-only log of state transitions, commands (logged before they are sent, §3.3), acks, stop requests, rate changes (`rate_change`, `rate_skipped`, §8.1) and recoveries |
 | `run_workers` | Workers joined to a run, their PREPARE ack data (capacity) and their measured clock offset with its error bound (`clock_offset_err_ns`, migration 0005, §6.1) |
 | `run_seconds` | Per-second merged histogram and counts from the aggregator |
-| `run_snapshots` | Every ingested snapshot, keyed `(run_id, worker_id, seq)` so redelivery is stored once, with its CPU reading (migration 0004) and dispatch window (migration 0006, §4.4) |
+| `run_snapshots` | Every ingested snapshot, keyed `(run_id, worker_id, seq)` so redelivery is stored once, with its CPU reading (migration 0004), dispatch window (migration 0006) and expected releases and schedule rate (migration 0007, §4.4) |
 | `snapshot_rejects` | Kafka messages that failed to decode or validate, keyed by `(topic, partition, offset)` |
-| `run_results` | Final merged histogram, percentiles and health summary, including worker CPU p95 (migration 0004) and the summed dispatch window (migration 0006, §4.5) |
+| `run_results` | Final merged histogram, percentiles and health summary, including worker CPU p95 (migration 0004), the summed dispatch window (migration 0006) and the summed expected releases (migration 0007, §4.5) |
+| `run_rate_requests` | Requests to change a running run's per-worker rate (`POST /runs/{id}/rate`, migration 0007, §8.5): written without a fence, taken by the run's driver, which records either the RATE's `cmd_seq` or why it was skipped |
 | `calibration_profiles` | Output of `cmd/calibrate` (migration 0003): one append-only row per calibration; the latest `measured_at` per host class wins (§9) |
 | `schema_migrations` | Applied migrations with their SHA-256, maintained by `store.Migrate` |
 
@@ -104,7 +105,11 @@ The legal transitions are defined once, in `internal/runstate`. `store.Transitio
 A closed-loop generator waits for a response before sending the next request. When the server stalls, the generator sends less, and the requests that would have run into the stall never get recorded. The reported p99 then looks far better than what users actually experience.
 
 ### 4.2 The model
-- When a run starts at `t_0` with rate `r`, request `i` has intended send time `t_i = t_0 + i/r`. After a `RATE` change at time `t_c`, the schedule starts again from `t_c` at the new rate.
+- When a run starts at `t_0` with rate `r`, request `i` has intended send time `t_i = t_0 + i/r`.
+- **A `RATE` change makes the schedule a list of segments.** Segment 0 starts at `t_0` at the configured rate; a change to rate `r'` effective at `t_c` adds a segment whose request `j` is intended at `t_c + j/r'`. Segment `k` ends where segment `k+1` starts: its requests intended before `t_c` keep their times, and its slots at or after `t_c` are never released. Each time is computed directly from `j` with exact integer arithmetic, so nothing drifts.
+  - `t_c` is always in the future when the change is accepted, inside `(t_0, t_0 + duration)` and after any earlier change (`engine.SetRate`; the worker NACKs anything else, §6.1). So no request that was already released or due is moved or skipped, and every intended time is still fixed before it arrives: the open-loop rule holds across the change.
+  - A dispatcher sleeping towards a slot of the old segment is woken when a segment is added, so a change that starts sooner than its next slot is not released late.
+  - Each segment starts with a request exactly at `t_c`, so a change can add at most one release per worker compared with the integral of the rate (§5).
 - The dispatcher releases request `i` at `t_i` and does not wait on earlier requests.
 - **Recorded latency = completion time − `t_i`.** If the server stalls for 2s, requests queued behind the stall record up to about 2s of latency, which is correct.
 - **Dispatch lag** (`actual_send − t_i`) goes into its own HDR histogram. It measures the generator's own health, not the server's.
@@ -115,8 +120,8 @@ A closed-loop generator waits for a response before sending the next request. Wh
 ### 4.3 Per-second snapshots
 - Every second a worker swaps its active histogram for a fresh one (double buffering, no lock on the hot path) and publishes a snapshot.
 - Topic: `loadforge.hdr.snapshots`. Key: `{run_id}:{worker_id}`, so each worker's snapshots go in order to one partition.
-- Payload (protobuf, hand-encoded in `internal/transport/snapshot.go`, which holds the field numbers): `version, run_id, worker_id, seq, interval_start, interval_end, latency_hist, lag_hist, send_delay_hist, ok, err, timeout, generator_dropped, intended, unfinished, clamped, final, reason, interval_ns, cpu_ns, cpu_window_ns, gomaxprocs, dispatch_ns`.
-  - The current version is **4**. Version 2 added `interval_ns` (field 19); version 3 added `cpu_ns`, `cpu_window_ns` and `gomaxprocs` (fields 20–22); version 4 added `dispatch_ns` (field 23). All are required, and a decoder rejects any other version, so aggregators and workers are upgraded together with no run in flight: a version 3 snapshot reaching a version 4 aggregator is rejected, which counts as a protocol violation for its run.
+- Payload (protobuf, hand-encoded in `internal/transport/snapshot.go`, which holds the field numbers): `version, run_id, worker_id, seq, interval_start, interval_end, latency_hist, lag_hist, send_delay_hist, ok, err, timeout, generator_dropped, intended, unfinished, clamped, final, reason, interval_ns, cpu_ns, cpu_window_ns, gomaxprocs, dispatch_ns, expected_mreq, target_mrate`.
+  - The current version is **5**. Version 2 added `interval_ns` (field 19); version 3 added `cpu_ns`, `cpu_window_ns` and `gomaxprocs` (fields 20–22); version 4 added `dispatch_ns` (field 23); version 5 added `expected_mreq` and `target_mrate` (fields 24–25). All are required, and a decoder rejects any other version, so aggregators, workers and controllers are upgraded together with no run in flight: a version 4 snapshot reaching a version 5 aggregator is rejected, which counts as a protocol violation for its run.
   - `cpu_ns` is the worker process's CPU time (user + system, `getrusage(RUSAGE_SELF)`, via `internal/procstat`) over `cpu_window_ns` on its monotonic clock; `gomaxprocs` is its `GOMAXPROCS`. CPU percent is `cpu_ns ÷ (cpu_window_ns × gomaxprocs) × 100`, the quantity calibration bounds (§9). It covers the whole process: engine, Kafka and NATS clients, GC.
   - Readings are taken only on the emitter's rotation goroutine, never on the dispatch path: a baseline at `t_0` (not when the START barrier is armed), one after each rotation and one for the final snapshot. Consecutive windows meet end to start, so no CPU time falls between snapshots. Each is one syscall per second and no heap allocation.
   - `cpu_window_ns = 0` means no reading (then `cpu_ns = 0`): a run stopped before START, a platform without `getrusage`, or a failed call. A failed reading also leaves the next snapshot without one, since it has no baseline. A worker never sends an estimate in place of a reading.
@@ -128,7 +133,9 @@ A closed-loop generator waits for a response before sending the next request. Wh
     - a dispatcher that keeps up has a window equal to the scheduled span, while one that is `L` behind at the end has a window `L` longer for the same number of releases, which is exactly its shortfall;
     - a target that stalls does not move it: the dispatcher still releases on schedule, so the stall shows in latency (and `generator_dropped` if the queue overflows), not in the rate. Requests waiting behind the in-flight cap were still released.
     - The window can end before `t_0 + duration` only when the run itself does: the last request completes before the schedule's end, so the final interval is closed early. The window then stops with the run, which can only round the ratio up by at most one request.
-  - It is computed at rotation from the same readings as `interval_ns`, so `0 ≤ dispatch_ns ≤ interval_ns`; encoders, decoders and the schema all enforce that. "`dispatch_ns = 0` ⇒ `intended = 0`" also holds in practice but is not enforced: a nanosecond tie at a rotation could break it, and a rejected snapshot would make the run INVALID.
+  - `expected_mreq` is how many releases the worker's schedule called for during `dispatch_ns`, in thousandths of a request: the integral of the schedule's rate (§4.2) over the interval's part of the dispatch window. While a dispatcher that is behind at the end of its schedule keeps releasing overdue requests, the last segment's rate continues, so a run with no rate change has `expected_mreq = rate × dispatch_ns` exactly, as version 4's denominator did. The engine takes the integral cumulatively from `t_0` and each interval reports the difference, so a run's snapshots sum exactly to the integral over its whole window, with no rounding drift. It is 0 whenever `dispatch_ns` is (enforced by encoders, decoders and the schema).
+  - `target_mrate` is the rate of the last segment the worker's schedule held when the interval closed, in milli-requests per second: the most recent rate it accepted, including one that takes effect later. It is always positive. The final snapshot's value is checked against the run's commanded rate (§5).
+  - `dispatch_ns` is computed at rotation from the same readings as `interval_ns`, so `0 ≤ dispatch_ns ≤ interval_ns`; encoders, decoders and the schema all enforce that. "`dispatch_ns = 0` ⇒ `intended = 0`" also holds in practice but is not enforced: a nanosecond tie at a rotation could break it, and a rejected snapshot would make the run INVALID.
   - `interval_start` and `interval_end` are wall-clock unix nanoseconds, used as labels only. A worker computes each label as `wall(t_0) + (monotonic time since t_0)`, so a wall-clock step during a run cannot make labels go backwards or overlap.
   - `reason` is set on the final snapshot only: `completed`, `stop`, `deadman` or `shutdown`.
   - Per interval, `latency_hist` and `send_delay_hist` each hold `ok + err + timeout` values and `lag_hist` holds `intended` values. Encoders and decoders reject a snapshot that breaks this.
@@ -148,11 +155,12 @@ Kafka delivers at least once. The aggregator writes are safe without a lease bec
 - `run_results` is written once (`ON CONFLICT DO NOTHING`).
 - `run_snapshots.interval_ns` is the interval's length on the worker's monotonic clock, carried by snapshot field `interval_ns` (§4.3). Summed into `run_seconds.interval_ns_total` and `run_results.interval_ns_total`, it gives worker-seconds of recording without subtracting wall-clock labels. It is **not** the dispatch window: the final interval runs until the drain ends, and the emitter keeps rotating during a long drain, so it includes time in which nothing was intended. That is what `dispatch_ns` is for (below).
 - `run_snapshots.dispatch_ns` (migration 0006) stores the snapshot's dispatch window (§4.3). The schema checks `0 ≤ dispatch_ns ≤ interval_ns`. It is NULL only on rows stored before version 4, which read as unmeasured, never as 0. A redelivery must match it too; a different window under a stored seq is a reused seq and is rejected.
+- `run_snapshots.expected_mreq` and `target_mrate` (migration 0007) store the snapshot's expected releases and schedule rate (§4.3). The schema checks `expected_mreq ≥ 0`, `target_mrate > 0` and that `expected_mreq` is 0 without a dispatch window. They are NULL only on rows stored before version 5, which read as unmeasured. A redelivery must match them too; a difference under a stored seq is a reused seq and is rejected.
 - `run_snapshots.cpu_ns`, `cpu_window_ns` and `gomaxprocs` (migration 0004) store the snapshot's CPU reading. They are NULL only on rows stored before version 3, which read as no reading. A redelivery must match them too; a different reading under a stored seq is a reused seq and is rejected.
 
 ### 4.5 The aggregator (`internal/aggregator`, `cmd/aggregator`)
 **Ingest.** One Kafka consumer group (`loadforge-aggregator`) reads `loadforge.hdr.snapshots`. Offsets are committed only for records marked after their Postgres write committed (`AutoCommitMarks`, with marks committed on revoke and on shutdown), and a rebalance waits until the current poll is handled. A Postgres failure is retried with backoff and never skipped, so the partition waits instead of losing a snapshot. For each record:
-1. Decode the payload (v4, standard histogram ranges, the counter invariants, the CPU fields, `dispatch_ns` within `interval_ns`).
+1. Decode the payload (v5, standard histogram ranges, the counter invariants, the CPU fields, `dispatch_ns` within `interval_ns`, `expected_mreq` 0 without a window, `target_mrate` positive).
 2. Check the key equals `{run_id}:{worker_id}` from the payload.
 3. Check the worker is a member of the run (`run_workers`).
 4. Check the record against the worker's stream: no seq after its final seq (from the STOP ack, else from a stored final snapshot); a final snapshot exactly at the final seq and nowhere else; no final snapshot below a stored seq.
@@ -168,7 +176,9 @@ A record failing steps 1–5 goes to `snapshot_rejects`, attributed to the run w
 - `rejected_snapshots` counts the run's rejects.
 - **Worker CPU p95** (`run_results.cpu_p95_pct`, from `cpu_samples` snapshots): for each member, the nearest-rank p95 (always one of the samples, never interpolated) of CPU percent over the snapshots in its stream that released requests (`intended > 0`); the run's figure is the highest across members. Drain-only snapshots are left out, since their low CPU would flatter the generator. It is NULL, so unmeasured (§5), if any member released requests in a snapshot without a CPU reading, if none of a member's stream is stored, or if no member released anything: the maximum over only the workers that reported could understate it.
 
-**Dispatch window** (`run_results.dispatch_ns_total`): the sum of `dispatch_ns` over every snapshot inside each member's stream, the same snapshots whose `intended` is summed. Windows are summed, never turned into per-snapshot ratios and averaged, so a slow second followed by a catch-up second counts as what it was, and drain-only snapshots add nothing to either side. A lost snapshot takes its releases and its window with it (completeness reports the gap). It is NULL, so unmeasured (§5), if any merged snapshot has no `dispatch_ns`.
+**Dispatch window** (`run_results.dispatch_ns_total`): the sum of `dispatch_ns` over every snapshot inside each member's stream, the same snapshots whose `intended` is summed. Windows are summed, never turned into per-snapshot ratios and averaged, so a slow second followed by a catch-up second counts as what it was, and drain-only snapshots add nothing to either side. A lost snapshot takes its releases and its window with it (completeness reports the gap). It is NULL if any merged snapshot has no `dispatch_ns`. Since version 5 it appears in the achieved-rate signal's detail only.
+
+**Expected releases** (`run_results.expected_mreq_total`): the sum of `expected_mreq` over the same snapshots, the denominator of achieved ÷ target rate. Each worker's value follows its own stepped schedule, so a run whose rate changed is judged against what each schedule actually called for. Like the window, counts are summed across snapshots and workers and divided once, never averaged as per-snapshot or per-worker ratios, and drain-only snapshots add nothing. It is NULL, so unmeasured (§5), if any merged snapshot has no `expected_mreq`.
 
 **Who writes the verdict.** The aggregator holds no lease, so it never writes `runs`. The controller builds the inputs with `store.VerdictInputs`, calls `health.Evaluate` and moves the run to its terminal state with the verdict and `verdict_detail` in one fenced `Transition`. Before then `run_results` is internal and is never displayed.
 
@@ -192,16 +202,17 @@ How each signal is measured (`internal/health`):
 | Signal | Measured as | Unmeasured when |
 |---|---|---|
 | Dispatch lag p99 | p99 of the run's merged lag histogram (`run_results.lag_p99_us`) | nothing was released |
-| Achieved ÷ target rate | Σintended ÷ (per-worker rate × `run_results.dispatch_ns_total`), summed over every worker (§4.3, §4.5). The rate is the run's stored per-worker rate, constant for the run while RATE is unsupported (§7) | no result; a merged snapshot predates version 4; or the summed window is 0 (nothing was dispatched) |
+| Achieved ÷ target rate | Σintended ÷ (`run_results.expected_mreq_total` / 1000), both summed over every snapshot of every worker (§4.3, §4.5). The expected count is each worker's schedule integrated over its dispatch window, so it follows mid-run RATE changes (§4.2) | no result; a merged snapshot predates version 5; or nothing was scheduled (the summed expected count is 0) |
 | `generator_dropped` ÷ intended | from `run_results` | nothing was released |
 | Snapshot completeness | received ÷ expected snapshots (§4.5) | nothing was expected |
 | Worker CPU p95 | `run_results.cpu_p95_pct`: the highest per-worker nearest-rank p95 of per-snapshot CPU percent (§4.3, §4.5) | no result; or a worker that released requests has a snapshot without a CPU reading or no stored snapshots; or nothing was released |
 | Clock offset spread | max − min of `run_workers.clock_offset_ns`, banded with each worker's `clock_offset_err_ns` (below) | any member's offset is `NULL`: it answered no clock probe, or its START ack carried no `clock_step_ns`. A one-worker run has no spread: 0, VALID |
 | Worker lost mid-run | any `run_workers.lost` | never |
-| Fencing or protocol violation | `protocol_violation` events plus `snapshot_rejects` attributed to the run | never |
+| Fencing or protocol violation | `protocol_violation` events, plus `snapshot_rejects` attributed to the run, plus each member whose stored final snapshot reports a `target_mrate` other than the run's commanded rate (the last `rate_change`, else the configured rate) | never |
 
-- **Unmeasured is DEGRADED, never VALID**, and `verdict_detail.unmeasured` lists each one. Every signal is now measured on a healthy run, so a run whose generator kept to its schedule can be **VALID**: dispatch lag and drops from the merged result, the achieved rate from the dispatch window (snapshot version 4), worker CPU (version 3) and clock offset spread (clock probes).
-- **Achieved ÷ target rate** counts releases, including those later dropped (which have their own signal). The engine never skips a request, so what it detects is a dispatcher that could not keep up: one `L` behind when its schedule ends scores about `D ÷ (D + L)` for a run of length `D`. A dispatcher that fell behind mid-run and caught up scores ≈ 1 here; that is dispatch lag's job. Integer slot counts mean a generator that keeps up scores marginally above 1 on short or slow runs, never below.
+- **Unmeasured is DEGRADED, never VALID**, and `verdict_detail.unmeasured` lists each one. Every signal is now measured on a healthy run, so a run whose generator kept to its schedule can be **VALID**: dispatch lag and drops from the merged result, the achieved rate from the expected releases (snapshot version 5), worker CPU (version 3) and clock offset spread (clock probes).
+- **Achieved ÷ target rate** counts releases, including those later dropped (which have their own signal). The engine never skips a request, so what it detects is a dispatcher that could not keep up: one `L` behind when its schedule ends scores about `D ÷ (D + L)` for a run of length `D`. A dispatcher that fell behind mid-run and caught up scores ≈ 1 here; that is dispatch lag's job. Integer slot counts mean a generator that keeps up scores marginally above 1 on short or slow runs, never below; each rate change can add one more release per worker (§4.2).
+- **The commanded rate is checked.** The expected count comes from each worker's own schedule, so it cannot show a worker that acked a RATE without applying it: its schedule, and so its expected count, would simply stay at the old rate. Every final snapshot's `target_mrate` must therefore equal the run's commanded rate, and a member whose does not is a protocol violation, so the run is INVALID. A worker records the last rate it accepted even when the run stops before that rate took effect, so a stop just after a RATE is not mistaken for a mismatch.
 - **Clock spread is banded on what the measurements can show.** Each worker's true offset lies within `offset ± err`. The run is VALID on this signal only if the widest spread those intervals allow, `max(offset+err) − min(offset−err)`, is within the VALID bound; INVALID only if the narrowest, `max(offset−err) − min(offset+err)`, is beyond the DEGRADED bound; DEGRADED otherwise. A measurement too coarse to decide is never VALID and never INVALID. The reported value is the spread of the point estimates; `detail` gives both bounds.
 - With no `run_results` row, every snapshot-derived signal is unmeasured.
 - An `ABORTED` run is INVALID whatever its signals.
@@ -226,7 +237,7 @@ Every command carries `{run_id, cmd_seq, fence_token, deadline}`. Every ack carr
 
 - **Membership:** PREPARE lists every worker in the run (`workers`). A worker that isn't listed never replies to any of that run's commands, so the controller sees missing acks rather than replies from outsiders.
 - **Run and worker IDs** are 1–64 characters of `[A-Za-z0-9_-]`, because they appear in NATS subjects and in the Kafka key.
-- **Ack status:** `ready` (PREPARE), `armed` (START), `stopped` (STOP, with `final_seq`) or `nack` (with `detail`).
+- **Ack status:** `ready` (PREPARE), `armed` (START), `scheduled` (RATE), `stopped` (STOP, with `final_seq`) or `nack` (with `detail`).
 - **Repeats and stale tokens:** a repeated `(run_id, cmd_seq)` gets the cached ack again. A `cmd_seq` below the last one handled, or a `fence_token` below the highest seen, is ignored with no action and no reply. A reused `cmd_seq` carrying a different command type is a protocol violation: the worker logs it and ignores it.
 - **One run at a time:** a worker NACKs a PREPARE (`busy with run …`) while another run is prepared, running or stopping.
 - **START:** if `start_at` has already passed when the START arrives, the worker NACKs it.
@@ -236,7 +247,11 @@ Every command carries `{run_id, cmd_seq, fence_token, deadline}`. Every ack carr
   - If the name does not resolve or no connection opens, the PREPARE is NACKed with a `warm-up:` detail.
   - Warm-up runs only for a PREPARE the worker would accept, so a refused config never contacts the target.
   - Requests go directly to the target with no HTTP proxy, because the warm connections do.
-- **RATE** is not implemented yet. Workers NACK it with `detail=unsupported`, which aborts the run.
+- **RATE** `{rate, effective_at}` changes a running run's per-worker rate from `effective_at` (§4.2). The controller sends it only while the run is RUNNING, for a request made through `POST /runs/{id}/rate` (§8.1, §8.5).
+  - A worker turns `effective_at` into a monotonic time once, on receipt, as it does `start_at`, and acks `scheduled`. It NACKs a RATE when it is not running (`not running`), when `effective_at` has passed, is not after `start_at`, is at or after the end of the run, or is not after its previous rate change, and when the rate exceeds its rate cap or calibrated capacity.
+  - Every member must ack by `effective_at − RateAckMargin` (production: `effective_at = now + 2s`, margin 500ms). A NACK, a missed deadline or an ack with another status aborts the run, exactly as during START: some workers on the new rate and some on the old would be a mixed schedule.
+  - Repeats and fencing are as for every command: a re-sent RATE gets the cached ack and changes nothing.
+  - The workers' clocks place `effective_at` within the clock offset spread of each other, the same bound that applies to `start_at` (§4.2).
 - **There is no ABORT command.** The controller aborts by sending STOP and recording ABORTED itself. A worker that receives SIGTERM stops gracefully, with `reason=shutdown`.
 - **Clock offset is measured by the controller with clock probes**, NTP-style, after every PREPARE ack and before READY (`internal/controlplane/clock.go`):
   - It sends each member 8 probes, 20ms apart, each waiting up to 250ms. A worker answers only for a run it has prepared and not yet started, on its own subscription, so a probe never waits behind command handling. The reply carries the worker's wall clock at receipt (`recv_at`) and how long it held the probe on its monotonic clock (`hold_ns`).
@@ -261,8 +276,9 @@ controller                                   workers (all N)
     │   store clock offsets ± error bounds
     │   all N acks before start_at − 500ms? else STOP + ABORT
     │   state: RUNNING              at start_at: t_0 = start_at, dispatching begins
-    │── RATE(rate, effective_at) ────────────▶│ restart the schedule at effective_at
-    │◀── ACK ─────────────────────────────────│
+    │── RATE(rate, effective_at) ────────────▶│ new schedule segment from effective_at
+    │◀── ACK(scheduled) ──────────────────────│
+    │   all N acks before effective_at − 500ms? else STOP + ABORT
     │── STOP ────────────────────────────────▶│ stop dispatching, drain in-flight up to
     │                                         │ the timeout, publish final snapshot
     │◀── ACK(final_seq) ──────────────────────│
@@ -270,7 +286,7 @@ controller                                   workers (all N)
     │   state: COMPLETED → verdict
 ```
 - Any NACK or missed deadline during PREPARE or START aborts the whole run. The run never starts with only some workers.
-- **Deadlines** (production values, `controlplane.DefaultConfig`): PREPARE acks within 10s (warm-up dials with a 5s timeout); START acks by `start_at − 500ms` with `start_at = now + 2s`; STOP acks within `drain_timeout + 30s + 2s`, the 30s being the worker's budget to deliver its final snapshot before acking. A missed STOP deadline aborts the run too (§8.1).
+- **Deadlines** (production values, `controlplane.DefaultConfig`): PREPARE acks within 10s (warm-up dials with a 5s timeout); START acks by `start_at − 500ms` with `start_at = now + 2s`; RATE acks by `effective_at − 500ms` with `effective_at = now + 2s`; STOP acks within `drain_timeout + 30s + 2s`, the 30s being the worker's budget to deliver its final snapshot before acking. A missed STOP deadline aborts the run too (§8.1).
 - **Re-sends.** Every member subscribes to the same subject, so the controller re-publishes an unacked command to all of them, every 500ms doubling to at most 4s, with the **same `cmd_seq`**. A worker that already answered replays its cached ack, which the controller drops as a duplicate.
 - `start_at` is the only wall-clock value the controller produces. It takes one `time.Now()` reading and derives both the wall-clock barrier and the run's end on its monotonic clock (`t_0 + duration`).
 - `final_seq` in the STOP ack tells the aggregator exactly when a worker's stream is complete.
@@ -291,7 +307,8 @@ controller                                   workers (all N)
 - Whether DEGRADED thresholds should come from each host's calibration profile. Profiles now exist (§9), and workers report CPU as the same quantity calibration measures (§4.3), but the CPU bounds are still the fixed defaults (70% / 85%, or per-run overrides); no threshold reads a profile yet.
 - ~~Worker CPU p95 is unmeasured~~: resolved, per-snapshot CPU in snapshot version 3 (§4.3, §4.5).
 - ~~Achieved ÷ target rate needs a dispatch window~~: resolved, per-snapshot `dispatch_ns` in snapshot version 4 (§4.3, §4.5, §5). The window ends at the end of the schedule or the last overdue release, whichever is later, so a slow dispatcher scores below 1 and a drain, a stall or a stop scores nothing against it.
-- **RATE and the achieved-rate denominator.** The denominator is the run's single per-worker rate × Σ`dispatch_ns`, which is correct only while the rate is constant for the run: today workers NACK RATE, which aborts the run (§6.1). When RATE is implemented, a snapshot whose window spans more than one rate needs the expected count itself: snapshot version 5 should add each snapshot's expected releases (the integral of the schedule's rate over its dispatch window, computed by the engine), and the verdict should sum those instead of multiplying by the config rate.
+- ~~RATE and the achieved-rate denominator~~: resolved, RATE is implemented (§4.2, §6.1, §8.1) and snapshot version 5 carries each snapshot's expected releases (`expected_mreq`), which the verdict sums instead of multiplying the configured rate by the window (§4.3, §4.5, §5).
+- **Ramp profiles.** A rate can be changed only by step requests (`POST /runs/{id}/rate`). A ramp in the run config would be a series of RATEs the driver sends on a timetable; nothing produces one yet.
 
 ## 8. Control plane (`internal/controlplane`, `cmd/controlplane`)
 
@@ -301,7 +318,7 @@ controller                                   workers (all N)
 1. **Create** (`POST /runs`): validate the shape (400), the safety limits (422), and that every listed worker sent a heartbeat within 5s naming no run (409). Then draw a fence token, take the lease, and only then insert the PENDING run, so a run never exists without a lease holder. Renewals start at once.
 2. **PREPARING:** heartbeats start (workers arm their dead-man's switch on PREPARE), then PREPARE `cmd_seq=1`. Each ack is recorded as it arrives (`RecordPrepareAck`). Any NACK, an ack with another status (a protocol violation), or a missed deadline aborts.
 3. **Clock probes** to every member (§6.1); a stop request meanwhile aborts, as during PREPARE. Then **READY**, and START `cmd_seq=2` with the barrier (§6.2). All armed: **RUNNING**, and each member's clock offset is recorded with its START clock step.
-4. Wait on the monotonic clock until `t_0 + duration`, or a stop request.
+4. Wait on the monotonic clock until `t_0 + duration`, or a stop request. Meanwhile, apply rate requests oldest first, found at once if made on this controller and by polling every `StopPoll` otherwise. For each: if `effective_at = now + RateLead` plus `RateAckMargin` would not fall before the end of the run, or the rate breaks the safety limits, record it skipped with the reason (`rate_skipped`) and send nothing. Otherwise take the next `cmd_seq` (logged first), mark the request taken under the fence and log a `rate_change` event with `cmd_seq`, rate and `effective_at`, then send RATE and wait for every `scheduled` ack (§6.1). While it waits, the end of the run and a stop request are handled up to `RateLead − RateAckMargin` late; the workers end their own schedules on time regardless. A request still pending at STOP is never sent.
 5. **STOPPING:** STOP with the next `cmd_seq`. Each `stopped` ack's `final_seq` is recorded once (`RecordStopAck`; a contradiction is a protocol violation and the run continues to its now-INVALID verdict). A NACK or a missed deadline aborts. Heartbeats stop once every worker has acked.
 6. **Finalization and verdict** (§8.4), then **COMPLETED** in one fenced write, and the lease is released.
 
@@ -322,6 +339,7 @@ After every STOP ack the driver waits for `run_results`. If the aggregator has n
 | Endpoint | Behaviour |
 |---|---|
 | `POST /runs` | Body: `id` (optional), `workers`, `method`, `target_url`, `rate_per_worker`, `duration_ms`, `max_in_flight`, `queue_depth`, `request_timeout_ms`, `drain_timeout_ms`, `thresholds`. The rate is **per worker**; the stored config is the PREPARE payload. 202 with the run's ID. |
+| `POST /runs/{id}/rate` | Body: `rate_per_worker`. 202 with `rate_request_id`. Writes a `run_rate_requests` row **without a fence**, like a stop request, so any controller instance can take it; the driver applies it (§8.1), and the run's events show whether it was sent (`rate_change`) or skipped (`rate_skipped`). 400 for a bad body or rate, 404 unknown, 409 if the run is not RUNNING, 422 if the rate breaks the safety limits or exceeds a member's calibrated capacity (refused here so a worker's NACK does not abort the run). |
 | `POST /runs/{id}/stop` | 202. Writes `runs.stop_requested_at` **without a fence** (drawing a token would fence out the driver); any controller instance can take it. The driver sees it at once if local, else within 1s by polling, logs a fenced `stop_requested` event, and stops: RUNNING → STOPPING → COMPLETED, or ABORTED before START. 404 unknown, 409 terminal. |
 | `GET /runs/{id}` | State, config, workers, events. **Results only once the run has its verdict**, always carrying it; an INVALID run's numbers are under `diagnostics`, never `results`. |
 | `GET /runs/{id}/live` | The aggregator's Redis progress hash, falling back to `store.RunProgress`. Always `provisional: true, verdict: "PENDING"`, whatever the cache holds; the verdict is only read from Postgres. |

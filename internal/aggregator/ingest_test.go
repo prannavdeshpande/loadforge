@@ -134,6 +134,30 @@ func TestIngestRejects(t *testing.T) {
 			},
 			run: "r", want: "reused",
 		},
+		{
+			name: "seq reused with different expected releases",
+			prepare: func(st *fakeStore, in *Ingester) {
+				_, _ = in.Handle(context.Background(), rec(t, good(), 0))
+			},
+			record: func(t *testing.T) Record {
+				s := good()
+				s.ExpectedMReq++
+				return rec(t, s, 1)
+			},
+			run: "r", want: "reused",
+		},
+		{
+			name: "seq reused with a different target rate",
+			prepare: func(st *fakeStore, in *Ingester) {
+				_, _ = in.Handle(context.Background(), rec(t, good(), 0))
+			},
+			record: func(t *testing.T) Record {
+				s := good()
+				s.TargetMRate *= 2
+				return rec(t, s, 1)
+			},
+			run: "r", want: "reused",
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			st := newFakeStore()

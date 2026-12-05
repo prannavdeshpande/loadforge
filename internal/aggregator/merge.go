@@ -25,6 +25,11 @@ type Merged struct {
 	// set once a snapshot without one (stored before version 4) is added.
 	dispatchNS      int64
 	dispatchMissing bool
+	// expectedMReq sums the snapshots' expected releases; expectedMissing
+	// is set once a snapshot without them (stored before version 5) is
+	// added.
+	expectedMReq    int64
+	expectedMissing bool
 	store.Counts
 	latency, lag, sendDelay *hdrhistogram.Histogram
 }
@@ -53,6 +58,9 @@ func (m *Merged) Add(r store.SnapshotRow) error {
 		return fmt.Errorf("aggregator: snapshot %s/%s/%d: dispatch_ns %d outside [0, interval_ns %d]",
 			r.RunID, r.WorkerID, r.Seq, *d, r.IntervalNS)
 	}
+	if e := r.ExpectedMReq; e != nil && (*e < 0 || (*e != 0 && (r.DispatchNS == nil || *r.DispatchNS == 0))) {
+		return fmt.Errorf("aggregator: snapshot %s/%s/%d: expected_mreq %d without a dispatch window", r.RunID, r.WorkerID, r.Seq, *e)
+	}
 	for _, p := range []struct {
 		name     string
 		dst, src *hdrhistogram.Histogram
@@ -68,6 +76,11 @@ func (m *Merged) Add(r store.SnapshotRow) error {
 		m.dispatchMissing = true
 	} else {
 		m.dispatchNS += *r.DispatchNS
+	}
+	if r.ExpectedMReq == nil {
+		m.expectedMissing = true
+	} else {
+		m.expectedMReq += *r.ExpectedMReq
 	}
 	m.Counts.Add(r.Counts)
 	return nil
@@ -97,6 +110,22 @@ func (m *Merged) DispatchNS() *int64 {
 	}
 	d := m.dispatchNS
 	return &d
+}
+
+// ExpectedMReq is the sum of the merged snapshots' expected releases, in
+// thousandths of a request: the denominator of achieved ÷ target rate
+// (design.md §4.5, §5). Each snapshot's value is the integral of its
+// worker's schedule rate over its dispatch window, so the sum follows
+// mid-run rate changes and leaves out drains. It is nil, so unmeasured, if
+// any merged snapshot did not report one or nothing was merged. Counts are
+// summed and divided once, never averaged as per-snapshot or per-worker
+// ratios.
+func (m *Merged) ExpectedMReq() *int64 {
+	if m.expectedMissing || m.N == 0 {
+		return nil
+	}
+	e := m.expectedMReq
+	return &e
 }
 
 // Percentiles reads the merged latency histogram (and the lag p99 from the
@@ -168,6 +197,7 @@ func snapshotRow(s *transport.Snapshot) (store.SnapshotRow, error) {
 		RunID: s.RunID, WorkerID: s.WorkerID, Seq: s.Seq,
 		IntervalStartNS: s.IntervalStart.UnixNano(), IntervalEndNS: s.IntervalEnd.UnixNano(),
 		IntervalNS: s.IntervalNS, DispatchNS: &s.DispatchNS,
+		ExpectedMReq: &s.ExpectedMReq, TargetMRate: &s.TargetMRate,
 		Counts: store.Counts{Intended: s.Intended, OK: s.OK, Err: s.Errors, Timeout: s.Timeouts,
 			Dropped: s.Dropped, Unfinished: s.Unfinished, Clamped: s.Clamped},
 		CPU:   store.CPU{NS: s.CPUNS, WindowNS: s.CPUWindowNS, GOMAXPROCS: s.GOMAXPROCS},
@@ -190,6 +220,7 @@ func sameSnapshot(a, b store.SnapshotRow) bool {
 	if a.RunID != b.RunID || a.WorkerID != b.WorkerID || a.Seq != b.Seq ||
 		a.IntervalStartNS != b.IntervalStartNS || a.IntervalEndNS != b.IntervalEndNS || a.IntervalNS != b.IntervalNS ||
 		!sameOptional(a.DispatchNS, b.DispatchNS) ||
+		!sameOptional(a.ExpectedMReq, b.ExpectedMReq) || !sameOptional(a.TargetMRate, b.TargetMRate) ||
 		a.Counts != b.Counts || a.CPU != b.CPU || a.Final != b.Final || a.Reason != b.Reason {
 		return false
 	}

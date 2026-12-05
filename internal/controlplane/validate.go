@@ -89,11 +89,8 @@ func (c *Controller) validate(req RunRequest) (validated, error) {
 	}
 
 	lim := c.cfg.Limits
-	if err := lim.MaxRatePerWorker.Check(prep.Rate); err != nil {
-		return validated{}, refuse(http.StatusUnprocessableEntity, "%v", err)
-	}
-	if total := prep.Rate * float64(len(prep.Workers)); total > lim.MaxTotalRate {
-		return validated{}, refuse(http.StatusUnprocessableEntity, "total rate %v req/s exceeds the limit of %v req/s", total, lim.MaxTotalRate)
+	if err := checkRateLimits(lim, prep.Rate, len(prep.Workers)); err != nil {
+		return validated{}, err
 	}
 	if d := ecfg.Duration; d > lim.MaxDuration {
 		return validated{}, refuse(http.StatusUnprocessableEntity, "duration %v exceeds the limit of %v", d, lim.MaxDuration)

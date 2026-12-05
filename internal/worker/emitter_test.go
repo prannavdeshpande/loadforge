@@ -102,6 +102,7 @@ func oneOK(start, end time.Time) engine.Interval {
 	_ = iv.SendDelay.RecordValue(10)
 	_ = iv.DispatchLag.RecordValue(5)
 	iv.Intended, iv.OK = 1, 1
+	iv.TargetMRate = 1000
 	return iv
 }
 
@@ -234,7 +235,7 @@ func TestEmitterFinishReportsUndeliveredFinal(t *testing.T) {
 	pub := &memPub{fail: true}
 	em := testEmitter(pub, 4)
 	now := time.Now()
-	seq, err := em.Finish(context.Background(), engine.Interval{Start: now, End: now}, transport.ReasonDeadman)
+	seq, err := em.Finish(context.Background(), engine.Interval{Start: now, End: now, TargetMRate: 1000}, transport.ReasonDeadman)
 	if err == nil {
 		t.Error("Finish succeeded although the final snapshot was not delivered")
 	}
@@ -251,7 +252,7 @@ func TestEmitterFinishHonoursDeadline(t *testing.T) {
 	defer cancel()
 	begin := time.Now()
 	now := time.Now()
-	if _, err := em.Finish(ctx, engine.Interval{Start: now, End: now}, transport.ReasonStop); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := em.Finish(ctx, engine.Interval{Start: now, End: now, TargetMRate: 1000}, transport.ReasonStop); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Finish error = %v, want deadline exceeded", err)
 	}
 	if d := time.Since(begin); d > 500*time.Millisecond {
@@ -263,7 +264,7 @@ func TestEmitterUnstartedRunHasOneEmptyFinal(t *testing.T) {
 	pub := &memPub{}
 	em := testEmitter(pub, 4)
 	now := time.Now()
-	if _, err := em.Finish(context.Background(), engine.Interval{Start: now, End: now}, transport.ReasonStop); err != nil {
+	if _, err := em.Finish(context.Background(), engine.Interval{Start: now, End: now, TargetMRate: 1000}, transport.ReasonStop); err != nil {
 		t.Fatal(err)
 	}
 	snaps := pub.delivered()
@@ -316,7 +317,7 @@ func TestEmitterUnstartedRunHasZeroIntervalNS(t *testing.T) {
 	pub := &memPub{}
 	em := testEmitter(pub, 4)
 	now := time.Now()
-	if _, err := em.Finish(context.Background(), engine.Interval{Start: now, End: now}, transport.ReasonStop); err != nil {
+	if _, err := em.Finish(context.Background(), engine.Interval{Start: now, End: now, TargetMRate: 1000}, transport.ReasonStop); err != nil {
 		t.Fatal(err)
 	}
 	if s := pub.delivered(); len(s) != 1 || s[0].IntervalNS != 0 {

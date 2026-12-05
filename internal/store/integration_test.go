@@ -515,6 +515,7 @@ func TestIntegrationSnapshotInsertDedupes(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)
 	row := SnapshotRow{RunID: "run-snap", WorkerID: "w1", Seq: 4, IntervalStartNS: 1, IntervalEndNS: 2, IntervalNS: 1_000_000_000, DispatchNS: ptr(int64(1_000_000_000)),
+		ExpectedMReq: ptr(int64(100_000)), TargetMRate: ptr(int64(100_000)),
 		Counts: Counts{Intended: 100, OK: 98, Err: 1, Timeout: 1}, Hists: hists(1),
 		CPU: CPU{NS: 3e8, WindowNS: 1e9, GOMAXPROCS: 2}}
 	if ins, err := s.InsertSnapshot(ctx, row); err != nil || !ins {
@@ -539,6 +540,27 @@ func TestIntegrationSnapshotInsertDedupes(t *testing.T) {
 	}
 	if d := got[0].DispatchNS; d == nil || *d != 1_000_000_000 {
 		t.Errorf("dispatch_ns = %v, want 1s", d)
+	}
+	if e, m := got[0].ExpectedMReq, got[0].TargetMRate; e == nil || *e != 100_000 || m == nil || *m != 100_000 {
+		t.Errorf("expected_mreq %v, target_mrate %v, want 100000 each", e, m)
+	}
+	// A row stored before migration 0007 reads as nil (unmeasured).
+	if _, err := s.Pool().Exec(ctx, `UPDATE run_snapshots SET expected_mreq = NULL, target_mrate = NULL WHERE run_id = 'run-snap' AND worker_id = 'w2'`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.SnapshotsForSeq(ctx, "run-snap", 4); err != nil || got[1].ExpectedMReq != nil || got[1].TargetMRate != nil {
+		t.Errorf("version 4 row: %+v, %v", got, err)
+	}
+	// The schema holds expected releases to the dispatch window, and the
+	// rate positive, whatever the caller.
+	for _, q := range []string{
+		`UPDATE run_snapshots SET dispatch_ns = 0 WHERE run_id = 'run-snap' AND worker_id = 'w1'`,
+		`UPDATE run_snapshots SET target_mrate = 0 WHERE run_id = 'run-snap' AND worker_id = 'w1'`,
+		`UPDATE run_snapshots SET expected_mreq = -1 WHERE run_id = 'run-snap' AND worker_id = 'w1'`,
+	} {
+		if _, err := s.Pool().Exec(ctx, q); err == nil {
+			t.Errorf("stored: %s", q)
+		}
 	}
 	// A row stored before migration 0006 has no dispatch window: it reads
 	// as nil (unmeasured), never as 0.
@@ -593,8 +615,8 @@ func TestIntegrationResultWrittenOnce(t *testing.T) {
 		t.Errorf("missing result: err = %v", err)
 	}
 	r := ResultRow{RunID: "run-res", ExpectedSnapshots: 10, ReceivedSnapshots: 9, IntervalNSTotal: 9_500_000_000,
-		DispatchNSTotal: ptr(int64(9_000_000_000)),
-		Counts:          Counts{Intended: 950, OK: 950}, Hists: hists(1), Percentiles: Percentiles{P50: 1000, Max: 2_000_000}}
+		DispatchNSTotal: ptr(int64(9_000_000_000)), ExpectedMReqTotal: ptr(int64(950_000)),
+		Counts: Counts{Intended: 950, OK: 950}, Hists: hists(1), Percentiles: Percentiles{P50: 1000, Max: 2_000_000}}
 	if ins, err := s.PutResult(ctx, r); err != nil || !ins {
 		t.Fatalf("put: %v %v", ins, err)
 	}
@@ -608,7 +630,8 @@ func TestIntegrationResultWrittenOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.ReceivedSnapshots != 9 || got.Max != 2_000_000 || got.IntervalNSTotal != 9_500_000_000 ||
-		got.DispatchNSTotal == nil || *got.DispatchNSTotal != 9_000_000_000 {
+		got.DispatchNSTotal == nil || *got.DispatchNSTotal != 9_000_000_000 ||
+		got.ExpectedMReqTotal == nil || *got.ExpectedMReqTotal != 950_000 {
 		t.Errorf("result = %+v", got)
 	}
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "no-such-run", Hists: hists(1)}); err == nil {

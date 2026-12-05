@@ -23,7 +23,7 @@ func healthy() Inputs {
 	return Inputs{
 		Workers: 2, HasResult: true,
 		LagP99US: i64(400),
-		Intended: 2000, TargetRatePerWorker: 100, DispatchWindowNS: i64(2 * 10e9),
+		Intended: 2000, ExpectedReleases: f64(2000), DispatchWindowNS: i64(2 * 10e9),
 		ExpectedSnapshots: 22, ReceivedSnapshots: 22,
 		CPUP95Percent:     f64(40),
 		ClockOffsetsNS:    offsets(-200_000, 300_000),
@@ -99,6 +99,11 @@ func TestSignalBandBoundaries(t *testing.T) {
 
 		{"worker lost", SignalWorkerLost, func(in *Inputs) { in.LostWorkers = []string{"w2"} }, Invalid},
 		{"protocol violation", SignalProtocolViolation, func(in *Inputs) { in.ProtocolViolations = 1 }, Invalid},
+		{"target rate mismatch", SignalProtocolViolation, func(in *Inputs) { in.TargetRateMismatches = []string{"w2"} }, Invalid},
+		// A run whose rate stepped: the expected count is what the stepped
+		// schedules called for, whatever the configured rate was.
+		{"stepped run on schedule", SignalAchievedRate, func(in *Inputs) { in.Intended, in.ExpectedReleases = 3000, f64(3000) }, Valid},
+		{"stepped run behind", SignalAchievedRate, func(in *Inputs) { in.Intended, in.ExpectedReleases = 2900, f64(3000) }, Degraded},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			in := healthy()
@@ -143,9 +148,8 @@ func TestUnmeasuredSignalsAreDegraded(t *testing.T) {
 		{"one error bound missing", SignalClockSpread, func(in *Inputs) { in.ClockOffsetErrsNS[0] = nil }},
 		{"no error bounds", SignalClockSpread, func(in *Inputs) { in.ClockOffsetErrsNS = nil }},
 		{"negative error bound", SignalClockSpread, func(in *Inputs) { in.ClockOffsetErrsNS[0] = i64(-1) }},
-		{"no dispatch window", SignalAchievedRate, func(in *Inputs) { in.DispatchWindowNS = nil }},
-		{"zero dispatch window", SignalAchievedRate, func(in *Inputs) { in.DispatchWindowNS = i64(0) }},
-		{"no target rate", SignalAchievedRate, func(in *Inputs) { in.TargetRatePerWorker = 0 }},
+		{"no expected releases (version 4 rows)", SignalAchievedRate, func(in *Inputs) { in.ExpectedReleases = nil }},
+		{"nothing scheduled", SignalAchievedRate, func(in *Inputs) { in.ExpectedReleases = f64(0) }},
 		{"nothing released: lag", SignalLagP99, func(in *Inputs) { in.LagP99US = nil }},
 		{"nothing released: drops", SignalDropped, func(in *Inputs) { in.Intended = 0 }},
 		{"nothing expected", SignalCompleteness, func(in *Inputs) { in.ExpectedSnapshots, in.ReceivedSnapshots = 0, 0 }},

@@ -37,6 +37,9 @@ func snap(run, w string, seq uint64, latUS ...int64) *transport.Snapshot {
 		IntervalStart: start, IntervalEnd: start.Add(time.Second), IntervalNS: int64(time.Second), DispatchNS: int64(time.Second),
 		Latency: hist(latUS...), SendDelay: hist(lags...), DispatchLag: hist(lags...),
 		Intended: int64(len(latUS)), OK: int64(len(latUS)),
+		// On schedule: the schedule called for exactly what was released,
+		// at 100/s.
+		ExpectedMReq: int64(len(latUS)) * 1000, TargetMRate: 100_000,
 		// 30% of 2 processors over the second.
 		CPUNS: int64(600 * time.Millisecond), CPUWindowNS: int64(time.Second), GOMAXPROCS: 2,
 	}

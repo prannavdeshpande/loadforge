@@ -40,6 +40,8 @@ func testConfig() Config {
 		ClockProbeTimeout:    200 * time.Millisecond,
 		StartLead:            500 * time.Millisecond,
 		StartAckMargin:       150 * time.Millisecond,
+		RateLead:             500 * time.Millisecond,
+		RateAckMargin:        150 * time.Millisecond,
 		FinalSnapshotTimeout: 2 * time.Second,
 		StopMargin:           500 * time.Millisecond,
 		RetryInterval:        100 * time.Millisecond,
