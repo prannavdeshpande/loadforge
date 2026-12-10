@@ -105,6 +105,49 @@ func (p *Profile) Validate() error {
 	return nil
 }
 
+// Calibration is the evidence a worker reports in its PREPARE ack for the
+// verdict engine to derive its CPU bounds (design.md §5, §9): the CPU of
+// the capacity step and, if the ramp stopped because the scheduler fell
+// behind (dispatch lag or drops), the CPU at which it did.
+//
+// Each step is judged again against the profile's own limits with the
+// stop rule, rather than by reading its Failed text, and the capacity step
+// found must be the profile's capacity. A profile with no passing step has
+// nothing to report (and a worker refuses to run on it).
+func (p *Profile) Calibration() (transport.Calibration, error) {
+	var (
+		pass   *Step
+		strain *float64
+	)
+	for i := range p.Steps {
+		s := &p.Steps[i]
+		limit, _ := p.Limits.broken(s)
+		if limit == LimitNone {
+			pass = s
+			continue
+		}
+		// The ramp stops at its first failing step.
+		if i != len(p.Steps)-1 {
+			return transport.Calibration{}, fmt.Errorf("calibrate: profile for %s: step %d at %v req/s fails (%s) but the ramp went on", p.HostClass, i, s.RatePerSec, limit)
+		}
+		if limit == LimitLag || limit == LimitDropped {
+			cpu := s.CPUPercent
+			strain = &cpu
+		}
+	}
+	if pass == nil {
+		return transport.Calibration{}, fmt.Errorf("calibrate: profile for %s has no passing step", p.HostClass)
+	}
+	if pass.RatePerSec != p.CapacityRPS {
+		return transport.Calibration{}, fmt.Errorf("calibrate: profile for %s: last passing step is %v req/s, capacity says %v", p.HostClass, pass.RatePerSec, p.CapacityRPS)
+	}
+	c := transport.Calibration{HostClass: p.HostClass, MeasuredAt: p.MeasuredAt, PassPct: pass.CPUPercent, StrainPct: strain}
+	if err := c.Validate(); err != nil {
+		return transport.Calibration{}, fmt.Errorf("calibrate: profile for %s: %w", p.HostClass, err)
+	}
+	return c, nil
+}
+
 // CheckHost refuses a profile measured on a host with a different CPU
 // count or GOMAXPROCS: its capacity says nothing about this one.
 func (p *Profile) CheckHost(numCPU, gomaxprocs int) error {

@@ -257,7 +257,7 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 		members = append(members, w)
 	}
 	sort.Strings(members) // the unmeasured reason names the same worker every time
-	cpuP95, cpuSamples, why := cpu.P95(members, stored)
+	cpuP95, cpuByWorker, cpuSamples, why := cpu.P95(members, stored)
 	if cpuP95 == nil {
 		log.Printf("aggregator: run %s: worker CPU p95 unmeasured: %s", runID, why)
 	}
@@ -271,6 +271,7 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 	}
 	return store.ResultRow{
 		CPUP95Pct:         cpuP95,
+		CPUP95ByWorker:    cpuByWorker,
 		CPUSamples:        cpuSamples,
 		DispatchNSTotal:   dispatch,
 		ExpectedMReqTotal: expectedMReq,

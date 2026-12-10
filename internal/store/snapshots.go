@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/loadforge/loadforge/internal/transport"
 )
 
 // These writes are made by the aggregator, which holds no run lease. They
@@ -273,6 +276,11 @@ type ResultRow struct {
 	// read from.
 	CPUP95Pct  *float64
 	CPUSamples int64
+	// CPUP95ByWorker is each member's own CPU p95, for the members that
+	// released requests (migration 0008); nil exactly when CPUP95Pct is,
+	// and its maximum is CPUP95Pct. Reads nil from a result written before
+	// migration 0008.
+	CPUP95ByWorker map[string]float64
 	// DispatchNSTotal sums the merged snapshots' dispatch windows; nil
 	// means unmeasured, because a merged snapshot had none (design.md §4.5).
 	DispatchNSTotal *int64
@@ -291,6 +299,9 @@ func (s *Store) PutResult(ctx context.Context, r ResultRow) (bool, error) {
 	if r.CPUSamples < 0 || (r.CPUP95Pct != nil && (*r.CPUP95Pct < 0 || r.CPUSamples == 0)) {
 		return false, fmt.Errorf("store: result %s: CPU p95 %v from %d samples", r.RunID, r.CPUP95Pct, r.CPUSamples)
 	}
+	if err := checkCPUByWorker(r); err != nil {
+		return false, err
+	}
 	if r.DispatchNSTotal != nil && *r.DispatchNSTotal < 0 {
 		return false, fmt.Errorf("store: result %s: negative dispatch_ns_total %d", r.RunID, *r.DispatchNSTotal)
 	}
@@ -303,13 +314,13 @@ func (s *Store) PutResult(ctx context.Context, r ResultRow) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `INSERT INTO run_results (run_id, expected_snapshots, received_snapshots, rejected_snapshots,
 			interval_ns_total, intended, ok, err, timeout, dropped, unfinished, clamped,
 			latency_hist, lag_hist, send_delay_hist, p50_us, p90_us, p99_us, p999_us, max_us, lag_p99_us,
-			cpu_p95_pct, cpu_samples, dispatch_ns_total, expected_mreq_total)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+			cpu_p95_pct, cpu_samples, dispatch_ns_total, expected_mreq_total, cpu_p95_by_worker)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
 		ON CONFLICT (run_id) DO NOTHING`,
 		r.RunID, r.ExpectedSnapshots, r.ReceivedSnapshots, r.RejectedSnapshots,
 		r.IntervalNSTotal, r.Intended, r.OK, r.Err, r.Timeout, r.Dropped, r.Unfinished, r.Clamped,
 		r.Latency, r.Lag, r.SendDelay, r.P50, r.P90, r.P99, r.P999, r.Max, r.LagP99,
-		r.CPUP95Pct, r.CPUSamples, r.DispatchNSTotal, r.ExpectedMReqTotal)
+		r.CPUP95Pct, r.CPUSamples, r.DispatchNSTotal, r.ExpectedMReqTotal, cpuByWorkerJSON(r.CPUP95ByWorker))
 	if err != nil {
 		return false, fmt.Errorf("store: put result %s: %w", r.RunID, err)
 	}
@@ -322,13 +333,48 @@ func (s *Store) GetResult(ctx context.Context, runID string) (ResultRow, error) 
 	err := s.pool.QueryRow(ctx, `SELECT run_id, expected_snapshots, received_snapshots, rejected_snapshots,
 			interval_ns_total, intended, ok, err, timeout, dropped, unfinished, clamped,
 			latency_hist, lag_hist, send_delay_hist, p50_us, p90_us, p99_us, p999_us, max_us, lag_p99_us,
-			cpu_p95_pct, cpu_samples, dispatch_ns_total, expected_mreq_total
+			cpu_p95_pct, cpu_samples, dispatch_ns_total, expected_mreq_total, cpu_p95_by_worker
 		FROM run_results WHERE run_id = $1`, runID).Scan(&r.RunID, &r.ExpectedSnapshots, &r.ReceivedSnapshots, &r.RejectedSnapshots,
 		&r.IntervalNSTotal, &r.Intended, &r.OK, &r.Err, &r.Timeout, &r.Dropped, &r.Unfinished, &r.Clamped,
 		&r.Latency, &r.Lag, &r.SendDelay, &r.P50, &r.P90, &r.P99, &r.P999, &r.Max, &r.LagP99,
-		&r.CPUP95Pct, &r.CPUSamples, &r.DispatchNSTotal, &r.ExpectedMReqTotal)
+		&r.CPUP95Pct, &r.CPUSamples, &r.DispatchNSTotal, &r.ExpectedMReqTotal, &r.CPUP95ByWorker)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ResultRow{}, fmt.Errorf("%w: result for run %s", ErrNotFound, runID)
 	}
 	return r, err
+}
+
+// checkCPUByWorker requires a result's per-worker CPU p95 to agree with
+// its highest: present exactly when it is, every value a non-negative
+// number, every key a worker ID, and the maximum equal to CPUP95Pct.
+func checkCPUByWorker(r ResultRow) error {
+	if r.CPUP95Pct == nil {
+		if len(r.CPUP95ByWorker) != 0 {
+			return fmt.Errorf("store: result %s: per-worker CPU p95 without a run CPU p95", r.RunID)
+		}
+		return nil
+	}
+	var hi float64
+	for w, v := range r.CPUP95ByWorker {
+		if err := transport.ValidateID("worker_id", w); err != nil {
+			return fmt.Errorf("store: result %s: per-worker CPU p95: %w", r.RunID, err)
+		}
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("store: result %s: worker %s CPU p95 %v", r.RunID, w, v)
+		}
+		hi = max(hi, v)
+	}
+	if len(r.CPUP95ByWorker) == 0 || hi != *r.CPUP95Pct {
+		return fmt.Errorf("store: result %s: per-worker CPU p95 %v does not have the run's highest %v", r.RunID, r.CPUP95ByWorker, *r.CPUP95Pct)
+	}
+	return nil
+}
+
+// cpuByWorkerJSON is the cpu_p95_by_worker column: SQL NULL when there is
+// no per-worker p95.
+func cpuByWorkerJSON(m map[string]float64) any {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }

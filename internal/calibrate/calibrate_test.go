@@ -231,3 +231,105 @@ func TestCalibrateAgainstTheInProcessStub(t *testing.T) {
 		t.Errorf("capacity %v with a failed first step", p.CapacityRPS)
 	}
 }
+
+// rampedProfile runs the ramp over scripted steps and wraps the result in
+// a profile, as Calibrate does.
+func rampedProfile(t *testing.T, steps func(rate float64) Step) Profile {
+	t.Helper()
+	capacity, ss, err := Ramp(context.Background(), &fakeStepper{steps: steps}, ramp())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := validProfile()
+	p.CapacityRPS, p.Steps = capacity, ss
+	return p
+}
+
+// cpuAt reports CPU proportional to rate: 10% at 500 req/s, 80% at 4000.
+func cpuAt(rate float64) float64 { return rate / 50 }
+
+func TestCalibrationEvidence(t *testing.T) {
+	ptr := func(v float64) *float64 { return &v }
+	for _, c := range []struct {
+		name      string
+		breakAt   float64 // first rate that breaks a limit; 0 = none
+		breakWith func(s *Step)
+		pass      float64
+		strain    *float64
+	}{
+		{name: "lag", breakAt: 2000, breakWith: func(s *Step) { s.LagP99US = 5000 }, pass: 20, strain: ptr(40)},
+		{name: "drops", breakAt: 2000, breakWith: func(s *Step) { s.Dropped = 3 }, pass: 20, strain: ptr(40)},
+		// The CPU bound stops the ramp at 4000 req/s (80% > 70%): no
+		// scheduler strain was seen below the default bounds.
+		{name: "cpu", pass: 40},
+		{name: "nothing released", breakAt: 2000, breakWith: func(s *Step) { s.Intended = 0 }, pass: 20},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := rampedProfile(t, func(rate float64) Step {
+				s := healthy(rate)
+				s.CPUPercent = cpuAt(rate)
+				if c.breakAt > 0 && rate >= c.breakAt {
+					c.breakWith(&s)
+				}
+				return s
+			})
+			got, err := p.Calibration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.HostClass != p.HostClass || !got.MeasuredAt.Equal(p.MeasuredAt) || got.PassPct != c.pass {
+				t.Errorf("calibration %+v, want pass %v", got, c.pass)
+			}
+			switch {
+			case c.strain == nil && got.StrainPct != nil:
+				t.Errorf("strain %v, want none", *got.StrainPct)
+			case c.strain != nil && (got.StrainPct == nil || *got.StrainPct != *c.strain):
+				t.Errorf("strain %v, want %v", got.StrainPct, *c.strain)
+			}
+		})
+	}
+}
+
+// A ramp that reached -max-rate without failing reports no strain.
+func TestCalibrationEvidenceEveryStepPassed(t *testing.T) {
+	p := rampedProfile(t, healthy) // 10% CPU throughout
+	got, err := p.Calibration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PassPct != 10 || got.StrainPct != nil || p.CapacityRPS != 8000 {
+		t.Errorf("calibration %+v at capacity %v", got, p.CapacityRPS)
+	}
+}
+
+// Steps are judged again by the stop rule against the profile's limits,
+// not by their stored Passed / Failed fields, and the result must agree
+// with the profile's capacity.
+func TestCalibrationEvidenceRejectsInconsistentProfiles(t *testing.T) {
+	base := func() Profile {
+		return rampedProfile(t, func(rate float64) Step {
+			s := healthy(rate)
+			if rate >= 2000 {
+				s.LagP99US = 5000
+			}
+			return s
+		})
+	}
+	for name, mut := range map[string]func(*Profile){
+		"no passing step":        func(p *Profile) { p.Steps = p.Steps[len(p.Steps)-1:]; p.CapacityRPS = 0 },
+		"capacity mismatch":      func(p *Profile) { p.CapacityRPS = 2000 },
+		"ramp went on":           func(p *Profile) { p.Steps = append(p.Steps, healthy(4000)); p.Steps[3].RatePerSec = 4000 },
+		"stored Passed is a lie": func(p *Profile) { p.Steps[0].LagP99US = 5000 },
+		"negative CPU":           func(p *Profile) { p.Steps[1].CPUPercent = -1 },
+	} {
+		p := base()
+		mut(&p)
+		if c, err := p.Calibration(); err == nil {
+			t.Errorf("%s: accepted, %+v", name, c)
+		}
+	}
+	p := base()
+	if _, err := p.Calibration(); err != nil {
+		t.Errorf("unchanged profile: %v", err)
+	}
+}

@@ -218,8 +218,9 @@ func (s *Store) FinalizeCandidates(ctx context.Context) ([]FinalizeCandidate, er
 }
 
 // VerdictInputs assembles the health signals for a run from Postgres, with
-// the run's thresholds. Worker CPU p95 and the summed dispatch window come
-// from run_results (§4.5); the target rate is the stored config's per-worker
+// the run's thresholds. Worker CPU p95 (each member's own, judged against
+// its override, calibration or default bounds, §5) and the summed dispatch
+// window come from run_results (§4.5); the target rate is the stored config's per-worker
 // rate (constant while RATE is unsupported, §7). Aborted reflects the stored state;
 // a controller about to abort sets it itself.
 func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs, health.Thresholds, error) {
@@ -228,6 +229,10 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 		return health.Inputs{}, health.Thresholds{}, err
 	}
 	th, err := health.ParseThresholds(run.Thresholds)
+	if err != nil {
+		return health.Inputs{}, health.Thresholds{}, fmt.Errorf("store: run %s: %w", runID, err)
+	}
+	cpuOverride, err := health.OverridesCPU(run.Thresholds)
 	if err != nil {
 		return health.Inputs{}, health.Thresholds{}, fmt.Errorf("store: run %s: %w", runID, err)
 	}
@@ -242,9 +247,11 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 		return health.Inputs{}, health.Thresholds{}, err
 	}
 	in := health.Inputs{
-		Aborted: run.State == runstate.Aborted,
-		Workers: len(workers),
+		Aborted:     run.State == runstate.Aborted,
+		Workers:     len(workers),
+		CPUOverride: cpuOverride,
 	}
+	in.CPUMembers = CPUMembers(workers)
 	for _, w := range workers {
 		in.ClockOffsetsNS = append(in.ClockOffsetsNS, w.ClockOffsetNS)
 		in.ClockOffsetErrsNS = append(in.ClockOffsetErrsNS, w.ClockOffsetErrNS)
@@ -267,6 +274,7 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 			in.LagP99US = &lag
 		}
 		in.CPUP95Percent = res.CPUP95Pct
+		in.CPUPerWorker = FillCPUPerWorker(in.CPUMembers, res.CPUP95ByWorker)
 		in.DispatchWindowNS = res.DispatchNSTotal
 		if res.ExpectedMReqTotal != nil {
 			e := float64(*res.ExpectedMReqTotal) / 1000
@@ -285,4 +293,43 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 		return health.Inputs{}, health.Thresholds{}, fmt.Errorf("store: violations for %s: %w", runID, err)
 	}
 	return in, th, nil
+}
+
+// CPUMembers lists a run's members with the calibration each reported in
+// its PREPARE ack, for the CPU signal (design.md §5).
+func CPUMembers(workers []RunWorker) []health.MemberCPU {
+	out := make([]health.MemberCPU, 0, len(workers))
+	for _, w := range workers {
+		m := health.MemberCPU{WorkerID: w.WorkerID}
+		if c := w.Calibration; c != nil {
+			m.Calibration = &health.CPUCalibration{HostClass: c.HostClass, PassPct: c.PassPct, StrainPct: c.StrainPct}
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// FillCPUPerWorker fills each member's own CPU p95 from the result and reports
+// whether the result recorded them. A result written before migration 0008
+// has none; one naming a worker that is not a member is not trusted. Either
+// way the verdict falls back to judging the highest p95 against the
+// strictest member bounds (design.md §5).
+func FillCPUPerWorker(members []health.MemberCPU, byWorker map[string]float64) bool {
+	if len(byWorker) == 0 {
+		return false
+	}
+	idx := make(map[string]int, len(members))
+	for i, m := range members {
+		idx[m.WorkerID] = i
+	}
+	for w := range byWorker {
+		if _, ok := idx[w]; !ok {
+			return false
+		}
+	}
+	for w, v := range byWorker {
+		p := v
+		members[idx[w]].P95 = &p
+	}
+	return true
 }

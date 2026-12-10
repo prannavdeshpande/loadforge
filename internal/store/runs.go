@@ -75,9 +75,12 @@ type RunWorker struct {
 	ClockOffsetNS    *int64
 	ClockOffsetErrNS *int64
 	CapacityRPS      *float64 // nil = unmeasured
-	FinalSeq         *uint64  // nil until the STOP ack reports it
-	StopDetail       string
-	Lost             bool
+	// Calibration is the CPU evidence of the profile the worker reported in
+	// its PREPARE ack (migration 0008); nil = uncalibrated.
+	Calibration *transport.Calibration
+	FinalSeq    *uint64 // nil until the STOP ack reports it
+	StopDetail  string
+	Lost        bool
 }
 
 // Event is a run_events row to append.
@@ -231,10 +234,25 @@ func (s *Store) RecordPrepareAck(ctx context.Context, runID string, fenceToken u
 	if a.Status != transport.StatusReady && a.Status != transport.StatusNack {
 		return fmt.Errorf("store: PREPARE ack status %q", a.Status)
 	}
+	// Calibration evidence is the worker's description of its own profile;
+	// the controller treats a malformed one as a protocol violation before
+	// it gets here.
+	var (
+		hostClass          *string
+		measuredAt         *time.Time
+		passPct, strainPct *float64
+	)
+	if c := a.Calibration; c != nil {
+		if err := c.Validate(); err != nil {
+			return fmt.Errorf("store: PREPARE ack from %s: %w", a.WorkerID, err)
+		}
+		hostClass, measuredAt, passPct, strainPct = &c.HostClass, &c.MeasuredAt, &c.PassPct, c.StrainPct
+	}
 	return s.guarded(ctx, runID, fenceToken, func(tx pgx.Tx, _ string) error {
 		if err := updateWorker(ctx, tx, runID, a.WorkerID,
-			`prepare_status = $3, prepare_detail = $4, capacity_rps = $5`,
-			string(a.Status), a.Detail, a.CapacityRPS); err != nil {
+			`prepare_status = $3, prepare_detail = $4, capacity_rps = $5, calibration_host_class = $6,
+			calibration_measured_at = $7, calibration_pass_pct = $8, calibration_strain_pct = $9`,
+			string(a.Status), a.Detail, a.CapacityRPS, hostClass, measuredAt, passPct, strainPct); err != nil {
 			return err
 		}
 		return appendEvent(ctx, tx, runID, fenceToken, ackEvent(EventPrepareAck, a), "", "")
@@ -378,7 +396,8 @@ func (s *Store) FinalReasons(ctx context.Context, runID string) (map[string]tran
 // RunWorkers lists a run's members, ordered by worker ID.
 func (s *Store) RunWorkers(ctx context.Context, runID string) ([]RunWorker, error) {
 	rows, err := s.pool.Query(ctx, `SELECT worker_id, coalesce(prepare_status, ''), coalesce(prepare_detail, ''),
-			clock_offset_ns, clock_offset_err_ns, capacity_rps, final_seq, coalesce(stop_detail, ''), lost
+			clock_offset_ns, clock_offset_err_ns, capacity_rps, final_seq, coalesce(stop_detail, ''), lost,
+			calibration_host_class, calibration_measured_at, calibration_pass_pct, calibration_strain_pct
 		FROM run_workers WHERE run_id = $1 ORDER BY worker_id`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("store: run workers: %w", err)
@@ -387,12 +406,19 @@ func (s *Store) RunWorkers(ctx context.Context, runID string) ([]RunWorker, erro
 	var out []RunWorker
 	for rows.Next() {
 		var (
-			w      RunWorker
-			status string
+			w          RunWorker
+			status     string
+			hostClass  *string
+			measuredAt *time.Time
+			passPct    *float64
+			strainPct  *float64
 		)
 		if err := rows.Scan(&w.WorkerID, &status, &w.PrepareDetail, &w.ClockOffsetNS, &w.ClockOffsetErrNS, &w.CapacityRPS,
-			&w.FinalSeq, &w.StopDetail, &w.Lost); err != nil {
+			&w.FinalSeq, &w.StopDetail, &w.Lost, &hostClass, &measuredAt, &passPct, &strainPct); err != nil {
 			return nil, err
+		}
+		if hostClass != nil && measuredAt != nil && passPct != nil { // the schema makes these all or none
+			w.Calibration = &transport.Calibration{HostClass: *hostClass, MeasuredAt: *measuredAt, PassPct: *passPct, StrainPct: strainPct}
 		}
 		w.PrepareStatus = transport.AckStatus(status)
 		out = append(out, w)

@@ -280,8 +280,16 @@ func (d *driver) prepare(ctx, rctx context.Context) error {
 		Deadline: deadline, Prepare: &d.prep}
 	var stop error
 	res, err := fanout(fctx, d.c.nc, d.cfg, cmd, d.members, deadline, func(a transport.Ack) bool {
-		switch a.Status {
-		case transport.StatusReady, transport.StatusNack:
+		// The worker's own description of its profile sets its CPU bounds
+		// (design.md §5): a malformed one is a violation, never stored.
+		var calibErr error
+		if a.Calibration != nil {
+			calibErr = a.Calibration.Validate()
+		}
+		switch {
+		case calibErr != nil:
+			stop = d.violation(ctx, a, "PREPARE ack carries malformed calibration: %v", calibErr)
+		case a.Status == transport.StatusReady, a.Status == transport.StatusNack:
 			if werr := d.write(ctx, func(ctx context.Context) error { return d.c.st.RecordPrepareAck(ctx, d.runID, d.fence, a) }); werr != nil {
 				stop = werr
 			} else if a.Status == transport.StatusNack {

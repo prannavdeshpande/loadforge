@@ -267,7 +267,7 @@ func (s *fakeStore) RecordPrepareAck(_ context.Context, runID string, token uint
 		if err != nil {
 			return err
 		}
-		w.PrepareStatus, w.PrepareDetail, w.CapacityRPS = a.Status, a.Detail, a.CapacityRPS
+		w.PrepareStatus, w.PrepareDetail, w.CapacityRPS, w.Calibration = a.Status, a.Detail, a.CapacityRPS, a.Calibration
 		s.appendLocked(fr, token, store.Event{Kind: store.EventPrepareAck, WorkerID: a.WorkerID, CmdSeq: a.CmdSeq, Detail: ackDetail(a)}, "", "")
 		return nil
 	})
@@ -434,7 +434,12 @@ func (s *fakeStore) VerdictInputs(_ context.Context, runID string) (health.Input
 	if err := json.Unmarshal(fr.run.Config, &cfg); err != nil {
 		return health.Inputs{}, health.Thresholds{}, err
 	}
-	in := health.Inputs{Aborted: fr.run.State == runstate.Aborted, Workers: len(fr.workers)}
+	cpuOverride, err := health.OverridesCPU(fr.run.Thresholds)
+	if err != nil {
+		return health.Inputs{}, health.Thresholds{}, err
+	}
+	in := health.Inputs{Aborted: fr.run.State == runstate.Aborted, Workers: len(fr.workers), CPUOverride: cpuOverride,
+		CPUMembers: store.CPUMembers(fr.workers)}
 	commanded := cfg.Rate
 	for _, e := range fr.events {
 		if e.Kind == store.EventRateChange {
@@ -466,6 +471,8 @@ func (s *fakeStore) VerdictInputs(_ context.Context, runID string) (health.Input
 		in.Intended, in.Dropped = res.Intended, res.Dropped
 		in.ExpectedSnapshots, in.ReceivedSnapshots = res.ExpectedSnapshots, res.ReceivedSnapshots
 		in.DispatchWindowNS = res.DispatchNSTotal
+		in.CPUP95Percent = res.CPUP95Pct
+		in.CPUPerWorker = store.FillCPUPerWorker(in.CPUMembers, res.CPUP95ByWorker)
 		if res.ExpectedMReqTotal != nil {
 			e := float64(*res.ExpectedMReqTotal) / 1000
 			in.ExpectedReleases = &e

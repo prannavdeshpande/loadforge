@@ -19,6 +19,7 @@ import (
 
 	"github.com/loadforge/loadforge/internal/calibrate"
 	"github.com/loadforge/loadforge/internal/safety"
+	"github.com/loadforge/loadforge/internal/transport"
 	"github.com/loadforge/loadforge/internal/worker"
 )
 
@@ -41,7 +42,10 @@ func run() error {
 		return errors.New("worker: -id and a positive -max-rate are required")
 	}
 
-	var capacity float64
+	var (
+		capacity float64
+		calib    *transport.Calibration
+	)
 	if *profilePath != "" {
 		p, err := calibrate.LoadForThisHost(*profilePath)
 		if err != nil {
@@ -50,8 +54,17 @@ func run() error {
 		if p.CapacityRPS <= 0 {
 			return fmt.Errorf("worker: profile %s: this host sustained no rate within the VALID bounds; it must not generate load", *profilePath)
 		}
-		capacity = p.CapacityRPS
-		log.Printf("worker %s: calibrated capacity %v req/s (host class %s, measured %s)", *id, capacity, p.HostClass, p.MeasuredAt.Format(time.RFC3339))
+		c, err := p.Calibration()
+		if err != nil {
+			return fmt.Errorf("worker: profile %s: %w", *profilePath, err)
+		}
+		capacity, calib = p.CapacityRPS, &c
+		strain := "none seen"
+		if c.StrainPct != nil {
+			strain = fmt.Sprintf("%.1f%%", *c.StrainPct)
+		}
+		log.Printf("worker %s: calibrated capacity %v req/s at %.1f%% CPU, scheduler strain at %s (host class %s, measured %s)",
+			*id, capacity, c.PassPct, strain, p.HostClass, p.MeasuredAt.Format(time.RFC3339))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -83,7 +96,7 @@ func run() error {
 	}
 	defer nc.Close()
 
-	w, err := worker.New(worker.Config{ID: *id, RateCap: safety.RateCap(*maxRate), CapacityRPS: capacity}, nc, pub)
+	w, err := worker.New(worker.Config{ID: *id, RateCap: safety.RateCap(*maxRate), CapacityRPS: capacity, Calibration: calib}, nc, pub)
 	if err != nil {
 		return err
 	}

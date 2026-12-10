@@ -337,3 +337,41 @@ func TestStopBeforeStartAborts(t *testing.T) {
 		t.Errorf("w1 final %+v", f)
 	}
 }
+
+// A PREPARE ack whose calibration evidence is malformed is a protocol
+// violation: it would set the worker's CPU bounds, so it is never stored.
+func TestMalformedCalibrationInPrepareAckAborts(t *testing.T) {
+	h := newHarness(t, harnessOpts{workers: 1})
+	h.addGhost("g1", func(_ *ghost, c transport.Command, _ int) *transport.Ack {
+		if c.Type == transport.CmdPrepare {
+			capacity := 1000.0
+			return &transport.Ack{Status: transport.StatusReady, CapacityRPS: &capacity,
+				Calibration: &transport.Calibration{HostClass: "c6i-2xl", MeasuredAt: time.Now(), PassPct: -5}}
+		}
+		return &transport.Ack{Status: transport.StatusNack, Detail: "not prepared"}
+	})
+	h.waitSeen("g1")
+	id := h.create(func(r *RunRequest) { r.Workers = []string{"w1", "g1"} })
+	run := h.waitTerminal(id, 15*time.Second)
+	if run.State != runstate.Aborted || !contains(lastReason(h.events(id)), "malformed calibration") {
+		t.Fatalf("state %s reason %q", run.State, lastReason(h.events(id)))
+	}
+	var violations int
+	for _, e := range h.events(id) {
+		if e.Kind == store.EventProtocolViolation && e.WorkerID == "g1" {
+			violations++
+		}
+	}
+	if violations != 1 {
+		t.Errorf("%d protocol violations from g1, want 1", violations)
+	}
+	ws, err := h.st.RunWorkers(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range ws {
+		if w.Calibration != nil {
+			t.Errorf("worker %s calibration stored: %+v", w.WorkerID, w.Calibration)
+		}
+	}
+}

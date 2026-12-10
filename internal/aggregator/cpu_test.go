@@ -162,3 +162,35 @@ func TestRedeliveryWithDifferentCPUIsRejected(t *testing.T) {
 		t.Errorf("different gomaxprocs: %v, want rejected", got)
 	}
 }
+
+// The result records each releasing worker's own p95, whose maximum is the
+// run's figure, so the verdict can judge each against its own bounds.
+func TestCPUP95ByWorkerIsRecorded(t *testing.T) {
+	h := newHarness(t)
+	h.st.addRun("r", runstate.Stopping, "w1", "w2", "w3")
+	h.ingest(withCPU(snap("r", "w1", 0, 100), 20), final(withCPU(snap("r", "w1", 1, 100), 20)))
+	h.ingest(withCPU(snap("r", "w2", 0, 100), 60), final(withCPU(snap("r", "w2", 1, 100), 60)))
+	// w3 released nothing: it has no p95 to judge.
+	h.ingest(withCPU(snap("r", "w3", 0), 5), final(withCPU(snap("r", "w3", 1), 5)))
+	if rep := h.tick(); len(rep.Finalized) != 1 {
+		t.Fatalf("not finalized: %+v", rep)
+	}
+	res, _ := h.st.result("r")
+	near(t, res.CPUP95Pct, 60)
+	if len(res.CPUP95ByWorker) != 2 || res.CPUP95ByWorker["w1"] != 20 || res.CPUP95ByWorker["w2"] != 60 {
+		t.Errorf("per-worker CPU p95 = %v, want w1 20 and w2 60", res.CPUP95ByWorker)
+	}
+}
+
+func TestCPUP95ByWorkerIsNilWhenUnmeasured(t *testing.T) {
+	h := newHarness(t)
+	h.st.addRun("r", runstate.Stopping, "w1", "w2")
+	h.ingest(withCPU(snap("r", "w1", 0, 100), 10), final(withCPU(snap("r", "w1", 1, 100), 10)))
+	h.ingest(withCPU(snap("r", "w2", 0, 100), -1), final(withCPU(snap("r", "w2", 1, 100), 30)))
+	if rep := h.tick(); len(rep.Finalized) != 1 {
+		t.Fatalf("not finalized: %+v", rep)
+	}
+	if res, _ := h.st.result("r"); res.CPUP95Pct != nil || res.CPUP95ByWorker != nil {
+		t.Errorf("CPU p95 %v, per worker %v, want both unmeasured", res.CPUP95Pct, res.CPUP95ByWorker)
+	}
+}

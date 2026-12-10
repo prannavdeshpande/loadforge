@@ -43,18 +43,37 @@ func (c RampConfig) Validate() error {
 	return nil
 }
 
-// judge applies the stop rule to a measured step.
-func (l Limits) judge(s *Step) {
+// Limit names the part of the stop rule a step broke.
+type Limit string
+
+const (
+	LimitNone     Limit = ""         // the step passed
+	LimitReleased Limit = "released" // nothing was released
+	LimitLag      Limit = "lag"      // dispatch-lag p99 above the VALID bound
+	LimitDropped  Limit = "dropped"  // generator_dropped above the VALID bound
+	LimitCPU      Limit = "cpu"      // process CPU above the VALID bound
+)
+
+// broken is the first limit a measured step breaks, in the stop rule's
+// order, with why; LimitNone if it passes. judge and CPU evidence
+// (Profile.Calibration) both read it, so they always agree.
+func (l Limits) broken(s *Step) (Limit, string) {
 	switch {
 	case s.Intended == 0:
-		s.Failed = "nothing was released"
+		return LimitReleased, "nothing was released"
 	case s.LagP99US > l.LagP99US:
-		s.Failed = fmt.Sprintf("dispatch lag p99 %dµs > %dµs", s.LagP99US, l.LagP99US)
+		return LimitLag, fmt.Sprintf("dispatch lag p99 %dµs > %dµs", s.LagP99US, l.LagP99US)
 	case s.Dropped > l.MaxDropped:
-		s.Failed = fmt.Sprintf("%d generator_dropped > %d", s.Dropped, l.MaxDropped)
+		return LimitDropped, fmt.Sprintf("%d generator_dropped > %d", s.Dropped, l.MaxDropped)
 	case s.CPUPercent > l.CPUPercent:
-		s.Failed = fmt.Sprintf("CPU %.1f%% > %.1f%%", s.CPUPercent, l.CPUPercent)
+		return LimitCPU, fmt.Sprintf("CPU %.1f%% > %.1f%%", s.CPUPercent, l.CPUPercent)
 	}
+	return LimitNone, ""
+}
+
+// judge applies the stop rule to a measured step.
+func (l Limits) judge(s *Step) {
+	_, s.Failed = l.broken(s)
 	s.Passed = s.Failed == ""
 }
 

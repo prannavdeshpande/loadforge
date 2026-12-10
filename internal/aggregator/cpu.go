@@ -46,33 +46,36 @@ func (c *CPUStats) Add(r store.SnapshotRow) {
 	c.samples[r.WorkerID] = append(c.samples[r.WorkerID], p)
 }
 
-// P95 returns the highest per-worker p95 over members, the number of
-// samples it was read from, and why it is unmeasured if it is (p95 nil).
-// stored is how many snapshots of each member's stream were stored.
-func (c *CPUStats) P95(members []string, stored map[string]int64) (p95 *float64, samples int64, why string) {
+// P95 returns the highest per-worker p95 over members, each releasing
+// member's own p95 (so the verdict can judge each worker against its own
+// calibrated bounds, design.md §5), the number of samples they were read
+// from, and why it is unmeasured if it is (p95 and byWorker nil).
+func (c *CPUStats) P95(members []string, stored map[string]int64) (p95 *float64, byWorker map[string]float64, samples int64, why string) {
 	var (
 		worst float64
 		any   bool
 	)
+	byWorker = map[string]float64{}
 	for _, w := range members {
 		switch {
 		case c.missing[w]:
-			return nil, 0, "worker " + w + " released requests in a snapshot without a CPU reading"
+			return nil, nil, 0, "worker " + w + " released requests in a snapshot without a CPU reading"
 		case stored[w] == 0:
-			return nil, 0, "no snapshot from worker " + w + " is stored"
+			return nil, nil, 0, "no snapshot from worker " + w + " is stored"
 		case !c.released[w]:
 			continue // released nothing: no CPU to judge
 		}
 		v := NearestRank(c.samples[w], cpuQuantile)
+		byWorker[w] = v
 		samples += int64(len(c.samples[w]))
 		if !any || v > worst {
 			worst, any = v, true
 		}
 	}
 	if !any {
-		return nil, 0, "no worker released requests"
+		return nil, nil, 0, "no worker released requests"
 	}
-	return &worst, samples, ""
+	return &worst, byWorker, samples, ""
 }
 
 // NearestRank is the q-quantile of xs by the nearest-rank method: the
