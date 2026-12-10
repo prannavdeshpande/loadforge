@@ -209,6 +209,10 @@ type Ack struct {
 	// PREPARE only. null means unmeasured; the verdict engine must not
 	// treat an unmeasured signal as VALID.
 	CapacityRPS *float64 `json:"capacity_rps"`
+	// PREPARE only: the CPU evidence of the calibration profile the worker
+	// loaded, from which the verdict engine derives the worker's CPU bounds
+	// (design.md §5, §9). null means uncalibrated: the default bounds apply.
+	Calibration *Calibration `json:"calibration"`
 
 	// START (armed) only: how far the worker's wall clock moved against its
 	// monotonic clock between the first clock probe it answered for the run
@@ -220,6 +224,41 @@ type Ack struct {
 	// when the worker's stream is complete.
 	FinalSeq *uint64 `json:"final_seq,omitempty"`
 }
+
+// Calibration identifies the calibration profile a worker loaded and
+// carries the CPU evidence its ramp measured (design.md §9). MeasuredAt is a
+// wall-clock label identifying the profile; nothing subtracts it.
+type Calibration struct {
+	HostClass  string    `json:"host_class"`
+	MeasuredAt time.Time `json:"measured_at"`
+	// PassPct is the process CPU percent of the capacity step: the last
+	// step that stayed within every VALID bound.
+	PassPct float64 `json:"pass_pct"`
+	// StrainPct is the process CPU percent of the first failing step, set
+	// only when that step broke the dispatch-lag or drop bound: the CPU at
+	// which the host's scheduler was seen to fall behind. nil when the ramp
+	// stopped on the CPU bound, never failed, or the step released nothing.
+	StrainPct *float64 `json:"strain_pct,omitempty"`
+}
+
+// Validate checks a calibration's shape.
+func (c *Calibration) Validate() error {
+	if err := ValidateID("host_class", c.HostClass); err != nil {
+		return err
+	}
+	if c.MeasuredAt.IsZero() {
+		return errors.New("transport: calibration without measured_at")
+	}
+	if !nonNegative(c.PassPct) {
+		return fmt.Errorf("transport: calibration pass_pct %v must be a non-negative finite number", c.PassPct)
+	}
+	if c.StrainPct != nil && !nonNegative(*c.StrainPct) {
+		return fmt.Errorf("transport: calibration strain_pct %v must be a non-negative finite number", *c.StrainPct)
+	}
+	return nil
+}
+
+func nonNegative(f float64) bool { return f >= 0 && !math.IsInf(f, 0) && !math.IsNaN(f) }
 
 // Heartbeat is the controller's keep-alive for a run (design.md §6.3).
 type Heartbeat struct {

@@ -1,6 +1,6 @@
 # LoadForge design
 
-Status: Phase 4 (control plane), every verdict signal measured (worker CPU, clock offset, dispatch window), mid-run RATE changes with snapshot version 5 · Last updated: 2026-12-03
+Status: Phase 4 (control plane), every verdict signal measured (worker CPU, clock offset, dispatch window), mid-run RATE changes with snapshot version 5, worker CPU bounds from calibration profiles · Last updated: 2026-12-10
 
 ## 1. Goals and non-goals
 
@@ -53,11 +53,11 @@ Postgres holds everything that has to be durable or auditable:
 |---|---|
 | `runs` | Run config, current state, `fence_token`, verdict, `finalize_requested`, `stop_requested_at` (migration 0002, §8.5) |
 | `run_events` | Append-only log of state transitions, commands (logged before they are sent, §3.3), acks, stop requests, rate changes (`rate_change`, `rate_skipped`, §8.1) and recoveries |
-| `run_workers` | Workers joined to a run, their PREPARE ack data (capacity) and their measured clock offset with its error bound (`clock_offset_err_ns`, migration 0005, §6.1) |
+| `run_workers` | Workers joined to a run, their PREPARE ack data (capacity, and the calibration profile's identity and CPU evidence, migration 0008, §5, §9) and their measured clock offset with its error bound (`clock_offset_err_ns`, migration 0005, §6.1) |
 | `run_seconds` | Per-second merged histogram and counts from the aggregator |
 | `run_snapshots` | Every ingested snapshot, keyed `(run_id, worker_id, seq)` so redelivery is stored once, with its CPU reading (migration 0004), dispatch window (migration 0006) and expected releases and schedule rate (migration 0007, §4.4) |
 | `snapshot_rejects` | Kafka messages that failed to decode or validate, keyed by `(topic, partition, offset)` |
-| `run_results` | Final merged histogram, percentiles and health summary, including worker CPU p95 (migration 0004), the summed dispatch window (migration 0006) and the summed expected releases (migration 0007, §4.5) |
+| `run_results` | Final merged histogram, percentiles and health summary, including worker CPU p95 (migration 0004) and each member's own CPU p95 (`cpu_p95_by_worker`, migration 0008), the summed dispatch window (migration 0006) and the summed expected releases (migration 0007, §4.5) |
 | `run_rate_requests` | Requests to change a running run's per-worker rate (`POST /runs/{id}/rate`, migration 0007, §8.5): written without a fence, taken by the run's driver, which records either the RATE's `cmd_seq` or why it was skipped |
 | `calibration_profiles` | Output of `cmd/calibrate` (migration 0003): one append-only row per calibration; the latest `measured_at` per host class wins (§9) |
 | `schema_migrations` | Applied migrations with their SHA-256, maintained by `store.Migrate` |
@@ -65,7 +65,7 @@ Postgres holds everything that has to be durable or auditable:
 - **Migrations** live in `internal/store/migrations/NNNN_name.sql`, numbered without gaps, and are embedded in every binary. `store.Migrate` applies the pending ones under a Postgres advisory lock, each in its own transaction. It refuses to start if an applied migration's checksum no longer matches its file (`ErrMigrationEdited`) or if the database has a version the binary doesn't know (`ErrSchemaTooNew`). `TestShippedMigrationsAreUnchanged` pins every shipped checksum, so an edit fails in CI before it reaches a database.
 - **The schema enforces the verdict rule:** a run has a verdict exactly when it is `COMPLETED` or `ABORTED`, and an `ABORTED` run is always `INVALID`.
 - **`run_events` is append-only**; a trigger rejects `UPDATE` and `DELETE`.
-- **Unmeasured is `NULL`:** `run_workers.clock_offset_ns` (with `clock_offset_err_ns`; the schema requires both or neither) and `capacity_rps` stay `NULL` when nothing was measured, and the verdict engine treats `NULL` as not VALID.
+- **Unmeasured is `NULL`:** `run_workers.clock_offset_ns` (with `clock_offset_err_ns`; the schema requires both or neither) and `capacity_rps` stay `NULL` when nothing was measured, and the verdict engine treats `NULL` as not VALID. The `run_workers.calibration_*` columns are all `NULL` (or all set, with `calibration_strain_pct` optional) for a worker that loaded no profile: that worker is judged on the default CPU bounds, which is not an unmeasured signal.
 
 Run state machine, stored in `runs.state` with every transition written to `run_events`:
 
@@ -174,7 +174,7 @@ A record failing steps 1–5 goes to `snapshot_rejects`, attributed to the run w
 - Expected snapshots per worker are `final_seq + 1` when the final seq is known.
 - A worker whose stream never ended (lost, or finalization forced) is expected to have reached the highest seq any member reached. That is a lower bound, so completeness is never overstated.
 - `rejected_snapshots` counts the run's rejects.
-- **Worker CPU p95** (`run_results.cpu_p95_pct`, from `cpu_samples` snapshots): for each member, the nearest-rank p95 (always one of the samples, never interpolated) of CPU percent over the snapshots in its stream that released requests (`intended > 0`); the run's figure is the highest across members. Drain-only snapshots are left out, since their low CPU would flatter the generator. It is NULL, so unmeasured (§5), if any member released requests in a snapshot without a CPU reading, if none of a member's stream is stored, or if no member released anything: the maximum over only the workers that reported could understate it.
+- **Worker CPU p95** (`run_results.cpu_p95_pct`, from `cpu_samples` snapshots): for each member, the nearest-rank p95 (always one of the samples, never interpolated) of CPU percent over the snapshots in its stream that released requests (`intended > 0`); the run's figure is the highest across members, and each releasing member's own p95 is kept in `run_results.cpu_p95_by_worker` (migration 0008) so the verdict can judge it against that worker's bounds (§5). Drain-only snapshots are left out, since their low CPU would flatter the generator. It is NULL, so unmeasured (§5), if any member released requests in a snapshot without a CPU reading, if none of a member's stream is stored, or if no member released anything: the maximum over only the workers that reported could understate it.
 
 **Dispatch window** (`run_results.dispatch_ns_total`): the sum of `dispatch_ns` over every snapshot inside each member's stream, the same snapshots whose `intended` is summed. Windows are summed, never turned into per-snapshot ratios and averaged, so a slow second followed by a catch-up second counts as what it was, and drain-only snapshots add nothing to either side. A lost snapshot takes its releases and its window with it (completeness reports the gap). It is NULL if any merged snapshot has no `dispatch_ns`. Since version 5 it appears in the achieved-rate signal's detail only.
 
@@ -192,7 +192,7 @@ Each run gets one verdict, which is the **worst** of its health signals. Thresho
 | Achieved ÷ target rate | ≥ 99% | ≥ 95% | < 95% |
 | `generator_dropped` ÷ intended | 0 | ≤ 0.1% | > 0.1% |
 | Snapshot completeness | 100% | ≥ 99% | < 99% |
-| Worker CPU p95 (from calibration headroom) | ≤ 70% | ≤ 85% | > 85% |
+| Worker CPU p95, per worker (bounds below) | ≤ 70% | ≤ 85% | > 85% |
 | Clock offset spread across workers | ≤ 1 ms | ≤ 5 ms | > 5 ms |
 | Worker lost mid-run | none | n/a | any |
 | Fencing or protocol violation | none | n/a | any |
@@ -205,7 +205,7 @@ How each signal is measured (`internal/health`):
 | Achieved ÷ target rate | Σintended ÷ (`run_results.expected_mreq_total` / 1000), both summed over every snapshot of every worker (§4.3, §4.5). The expected count is each worker's schedule integrated over its dispatch window, so it follows mid-run RATE changes (§4.2) | no result; a merged snapshot predates version 5; or nothing was scheduled (the summed expected count is 0) |
 | `generator_dropped` ÷ intended | from `run_results` | nothing was released |
 | Snapshot completeness | received ÷ expected snapshots (§4.5) | nothing was expected |
-| Worker CPU p95 | `run_results.cpu_p95_pct`: the highest per-worker nearest-rank p95 of per-snapshot CPU percent (§4.3, §4.5) | no result; or a worker that released requests has a snapshot without a CPU reading or no stored snapshots; or nothing was released |
+| Worker CPU p95 | each member's nearest-rank p95 of per-snapshot CPU percent (`run_results.cpu_p95_by_worker`, §4.3, §4.5), judged against its own bounds (below); the signal is the worst, its value the p95 of the worker that decided it | no result; or a worker that released requests has a snapshot without a CPU reading or no stored snapshots; or nothing was released; or the per-worker values disagree with `cpu_p95_pct` |
 | Clock offset spread | max − min of `run_workers.clock_offset_ns`, banded with each worker's `clock_offset_err_ns` (below) | any member's offset is `NULL`: it answered no clock probe, or its START ack carried no `clock_step_ns`. A one-worker run has no spread: 0, VALID |
 | Worker lost mid-run | any `run_workers.lost` | never |
 | Fencing or protocol violation | `protocol_violation` events, plus `snapshot_rejects` attributed to the run, plus each member whose stored final snapshot reports a `target_mrate` other than the run's commanded rate (the last `rate_change`, else the configured rate) | never |
@@ -214,6 +214,12 @@ How each signal is measured (`internal/health`):
 - **Achieved ÷ target rate** counts releases, including those later dropped (which have their own signal). The engine never skips a request, so what it detects is a dispatcher that could not keep up: one `L` behind when its schedule ends scores about `D ÷ (D + L)` for a run of length `D`. A dispatcher that fell behind mid-run and caught up scores ≈ 1 here; that is dispatch lag's job. Integer slot counts mean a generator that keeps up scores marginally above 1 on short or slow runs, never below; each rate change can add one more release per worker (§4.2).
 - **The commanded rate is checked.** The expected count comes from each worker's own schedule, so it cannot show a worker that acked a RATE without applying it: its schedule, and so its expected count, would simply stay at the old rate. Every final snapshot's `target_mrate` must therefore equal the run's commanded rate, and a member whose does not is a protocol violation, so the run is INVALID. A worker records the last rate it accepted even when the run stops before that rate took effect, so a stop just after a RATE is not mistaken for a mismatch.
 - **Clock spread is banded on what the measurements can show.** Each worker's true offset lies within `offset ± err`. The run is VALID on this signal only if the widest spread those intervals allow, `max(offset+err) − min(offset−err)`, is within the VALID bound; INVALID only if the narrowest, `max(offset−err) − min(offset+err)`, is beyond the DEGRADED bound; DEGRADED otherwise. A measurement too coarse to decide is never VALID and never INVALID. The reported value is the spread of the point estimates; `detail` gives both bounds.
+- **Worker CPU bounds come from each worker's calibration** (§9), by precedence, decided once per run:
+  1. **Per-run override.** If `runs.thresholds` sets `cpu_valid` or `cpu_degraded`, both CPU bounds come from the override (a key left out takes its default) for every worker, and profiles are ignored for CPU. An override's VALID bound is never paired with a profile's DEGRADED bound.
+  2. **Calibration profile.** A worker whose PREPARE ack carried calibration evidence (§6.1) gets `DEGRADED ≤ min(85, strain_pct)` and `VALID ≤ min(70, DEGRADED)` when `strain_pct` is set, else 70 / 85, each rounded down to 0.1%. `strain_pct` is the CPU of the calibration step at which the scheduler fell behind (dispatch lag or drops). Calibration never loosens a bound: it measured nothing above the VALID CPU bound. The VALID bound is not the capacity step's CPU (`pass_pct`, recorded for audit): that is a 10s average, and a 1s p95 at the same rate can exceed it, so a healthy run at calibrated capacity would be marked DEGRADED. Below the strain point the run's own dispatch-lag and drop signals guard the measurement.
+  3. **Defaults** (70 / 85) for a worker that loaded no profile. An uncalibrated worker is not an unmeasured signal, so a run without profiles can still be VALID.
+  - Each worker's p95 is judged against its own bounds; workers that released nothing are not judged. `verdict_detail.cpu_bands` records every member's bounds, their source (`override`, `calibration` or `default`), its p95 and its strain point; `thresholds.cpu_*` apply only to workers whose source is `override` or `default`.
+  - A result written before migration 0008 holds only the highest p95. It is judged against the strictest bounds of any member, which can only make the verdict worse, never better.
 - With no `run_results` row, every snapshot-derived signal is unmeasured.
 - An `ABORTED` run is INVALID whatever its signals.
 - **A stream that ended early aborts the run.** If any member's stored final snapshot has reason `deadman` or `shutdown`, that worker stopped generating load before the run's end (for example on a one-way partition that dropped controller heartbeats but not the worker's). The controller then records the run ABORTED / INVALID instead of COMPLETED (`FinalReasons`, §8.4).
@@ -238,6 +244,7 @@ Every command carries `{run_id, cmd_seq, fence_token, deadline}`. Every ack carr
 - **Membership:** PREPARE lists every worker in the run (`workers`). A worker that isn't listed never replies to any of that run's commands, so the controller sees missing acks rather than replies from outsiders.
 - **Run and worker IDs** are 1–64 characters of `[A-Za-z0-9_-]`, because they appear in NATS subjects and in the Kafka key.
 - **Ack status:** `ready` (PREPARE), `armed` (START), `scheduled` (RATE), `stopped` (STOP, with `final_seq`) or `nack` (with `detail`).
+- **PREPARE ack data:** `capacity_rps` and `calibration` (`{host_class, measured_at, pass_pct, strain_pct?}`), both explicit `null` for an uncalibrated worker (§9). `calibration` identifies the profile the worker loaded and carries its CPU evidence, from which the verdict derives the worker's CPU bounds (§5); `measured_at` is a label, never subtracted. A malformed `calibration` (bad host class, no `measured_at`, a negative or non-finite percentage) is a protocol violation and aborts the run; it is never stored.
 - **Repeats and stale tokens:** a repeated `(run_id, cmd_seq)` gets the cached ack again. A `cmd_seq` below the last one handled, or a `fence_token` below the highest seen, is ignored with no action and no reply. A reused `cmd_seq` carrying a different command type is a protocol violation: the worker logs it and ignores it.
 - **One run at a time:** a worker NACKs a PREPARE (`busy with run …`) while another run is prepared, running or stopping.
 - **START:** if `start_at` has already passed when the START arrives, the worker NACKs it.
@@ -304,7 +311,7 @@ controller                                   workers (all N)
 - ~~Exactly-once versus at-least-once snapshot ingestion~~: resolved, at-least-once with deduplication in Postgres (§4.4).
 - ~~Clock-sync requirement for workers~~: resolved, the controller measures each worker's offset with clock probes after PREPARE and the spread is a verdict signal (§5, §6.1). Running chrony (or another NTP client) on worker hosts is still recommended: it is what keeps the spread small, and the probes only report it.
 - **Clock drift during a run.** Offsets are measured before START and widened by any step up to START. A clock that steps or slews after START no longer affects `t_0`, which is fixed on the monotonic clock then, but it does skew the snapshot interval labels. Those are labels only (§4.2); nothing measures them yet.
-- Whether DEGRADED thresholds should come from each host's calibration profile. Profiles now exist (§9), and workers report CPU as the same quantity calibration measures (§4.3), but the CPU bounds are still the fixed defaults (70% / 85%, or per-run overrides); no threshold reads a profile yet.
+- ~~Whether DEGRADED thresholds should come from each host's calibration profile~~: resolved for worker CPU, which each PREPARE ack's calibration evidence bounds per worker (§5, §6.1, §9). The dispatch-lag bounds are still the defaults; the profile's jitter baseline could set them, but nothing reads it yet.
 - ~~Worker CPU p95 is unmeasured~~: resolved, per-snapshot CPU in snapshot version 3 (§4.3, §4.5).
 - ~~Achieved ÷ target rate needs a dispatch window~~: resolved, per-snapshot `dispatch_ns` in snapshot version 4 (§4.3, §4.5, §5). The window ends at the end of the schedule or the last overdue release, whichever is later, so a slow dispatcher scores below 1 and a drain, a stall or a stop scores nothing against it.
 - ~~RATE and the achieved-rate denominator~~: resolved, RATE is implemented (§4.2, §6.1, §8.1) and snapshot version 5 carries each snapshot's expected releases (`expected_mreq`), which the verdict sums instead of multiplying the configured rate by the window (§4.3, §4.5, §5).
@@ -364,5 +371,7 @@ calibrate run -host-class NAME [-out profile.json] [-pg DSN] [-target URL]
 **The profile** (JSON, `MethodVersion` 1) holds the host class, hostname, CPU count, GOMAXPROCS, Go version, target, jitter, limits, every step and `measured_at`. It is written to `-out` and/or appended to `calibration_profiles`. `MethodVersion` changes whenever the method does, and a worker refuses a profile with another version.
 
 **Workers** load a profile with `-profile`. A worker refuses to start if the profile was measured with a different CPU count or GOMAXPROCS, or if its capacity is 0 (that host cannot generate load within the VALID bounds). Otherwise it reports the capacity in every PREPARE ack (`run_workers.capacity_rps`, shown by `GET /runs/{id}`) and NACKs any rate above it (§6.1). Without a profile, capacity stays `null` and only the rate cap applies.
+
+**CPU evidence.** A worker also reports the profile's CPU evidence in every PREPARE ack (`calibration`, stored in `run_workers.calibration_*`, migration 0008): `pass_pct`, the CPU of the capacity step, and `strain_pct`, the CPU of the first failing step if it failed on dispatch lag or drops (absent if it failed on the CPU bound or every step passed). Every step is judged again with the stop rule against the profile's own limits, not read from its `failed` text, and the last passing step must be the profile's capacity; a worker refuses a profile where it is not. The verdict derives the worker's CPU bounds from `strain_pct` (§5). The profile travels with the worker, not through `calibration_profiles`, so a run is judged on the profile the worker actually enforced its capacity with.
 
 Calibrate on an otherwise idle host: anything else using its CPU lowers the measured capacity.

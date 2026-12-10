@@ -141,3 +141,51 @@ func TestSubjects(t *testing.T) {
 		}
 	}
 }
+
+// An uncalibrated worker's PREPARE ack says so explicitly; a calibrated
+// one's evidence survives the round trip.
+func TestAckCalibrationRoundTrip(t *testing.T) {
+	b, err := json.Marshal(Ack{WorkerID: "w1", RunID: "run-1", CmdSeq: 1, Status: StatusReady})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"calibration":null`) {
+		t.Errorf("ack %s lacks calibration: uncalibrated must be explicit", b)
+	}
+
+	strain := 42.5
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	in := Ack{WorkerID: "w1", RunID: "run-1", CmdSeq: 1, Status: StatusReady,
+		Calibration: &Calibration{HostClass: "c6i-2xl", MeasuredAt: at, PassPct: 31.25, StrainPct: &strain}}
+	if b, err = json.Marshal(in); err != nil {
+		t.Fatal(err)
+	}
+	var out Ack
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	c := out.Calibration
+	if c == nil || c.HostClass != "c6i-2xl" || !c.MeasuredAt.Equal(at) || c.PassPct != 31.25 || c.StrainPct == nil || *c.StrainPct != 42.5 {
+		t.Errorf("round trip: %s -> %+v", b, c)
+	}
+	if err := c.Validate(); err != nil {
+		t.Errorf("valid calibration: %v", err)
+	}
+}
+
+func TestCalibrationValidateRejects(t *testing.T) {
+	neg, nan := -1.0, math.NaN()
+	for name, c := range map[string]Calibration{
+		"bad host class":  {HostClass: "a.b", MeasuredAt: time.Now(), PassPct: 10},
+		"no measured_at":  {HostClass: "c", PassPct: 10},
+		"negative pass":   {HostClass: "c", MeasuredAt: time.Now(), PassPct: -1},
+		"NaN pass":        {HostClass: "c", MeasuredAt: time.Now(), PassPct: math.NaN()},
+		"infinite pass":   {HostClass: "c", MeasuredAt: time.Now(), PassPct: math.Inf(1)},
+		"negative strain": {HostClass: "c", MeasuredAt: time.Now(), PassPct: 10, StrainPct: &neg},
+		"NaN strain":      {HostClass: "c", MeasuredAt: time.Now(), PassPct: 10, StrainPct: &nan},
+	} {
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

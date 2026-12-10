@@ -55,6 +55,15 @@ type Inputs struct {
 	ExpectedSnapshots, ReceivedSnapshots int64
 
 	CPUP95Percent *float64 // highest per-worker p95 (run_results.cpu_p95_pct); nil = unmeasured
+	// CPUMembers lists every member with its own CPU p95 and calibration,
+	// so each worker is judged against its own bounds (design.md §5).
+	// CPUPerWorker is false when the result holds only the highest p95
+	// (written before migration 0008); the P95 fields are then nil.
+	// CPUOverride is true when the run's thresholds set a CPU bound
+	// (OverridesCPU): t's CPU bounds then apply to every worker.
+	CPUMembers   []MemberCPU
+	CPUPerWorker bool
+	CPUOverride  bool
 
 	// ClockOffsetsNS is each worker's wall clock minus the controller's,
 	// measured by clock probes, and ClockOffsetErrsNS the bound on each
@@ -85,6 +94,10 @@ type Result struct {
 	Degraded   []string   `json:"degraded,omitempty"`   // signals at DEGRADED
 	Invalid    []string   `json:"invalid,omitempty"`    // signals at INVALID
 	Unmeasured []string   `json:"unmeasured,omitempty"` // signals not measured (counted as DEGRADED)
+	// CPUBands are the CPU bounds each member was judged against and where
+	// they came from; Thresholds' CPU bounds apply only to workers whose
+	// source is override or default.
+	CPUBands []CPUBand `json:"cpu_bands,omitempty"`
 }
 
 // Detail is the JSON stored in runs.verdict_detail.
@@ -211,15 +224,16 @@ func Evaluate(in Inputs, t Thresholds) (Result, error) {
 	}
 
 	// Worker CPU comes from the snapshots (design.md §4.5), so it needs a
-	// result like the other snapshot-derived signals.
+	// result like the other snapshot-derived signals. Each member's bounds
+	// are recorded whether or not it was measured.
+	r.CPUBands = cpuBands(in, t)
 	switch {
 	case !in.HasResult:
 		add(unmeasured(SignalCPU, noResult))
 	case in.CPUP95Percent == nil:
 		add(unmeasured(SignalCPU, "not every worker that released requests reported CPU for each of those snapshots"))
 	default:
-		v := *in.CPUP95Percent
-		add(Signal{Name: SignalCPU, Value: num(v), Unit: "percent", Verdict: lowerIsBetter(v, t.CPUValid, t.CPUDegraded)})
+		add(cpuSignal(in, t, r.CPUBands))
 	}
 
 	add(clockSpread(in, t))

@@ -69,7 +69,8 @@ func TestIntegrationVerdictInputsCPU(t *testing.T) {
 	newRun(t, s, "cpu-hot", "w1")
 	p95 := 72.5
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "cpu-hot", ExpectedSnapshots: 1, ReceivedSnapshots: 1,
-		Counts: Counts{Intended: 10, OK: 10}, Hists: h, CPUP95Pct: &p95, CPUSamples: 30}); err != nil {
+		Counts: Counts{Intended: 10, OK: 10}, Hists: h, CPUP95Pct: &p95, CPUSamples: 30,
+		CPUP95ByWorker: map[string]float64{"w1": p95}}); err != nil {
 		t.Fatal(err)
 	}
 	res, err := s.GetResult(ctx, "cpu-hot")

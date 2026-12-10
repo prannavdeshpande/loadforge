@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/loadforge/loadforge/internal/transport"
 )
@@ -37,6 +38,49 @@ func TestNewRejectsAnInvalidCapacity(t *testing.T) {
 		if err == nil {
 			_ = w.Close(context.Background())
 			t.Errorf("capacity %v accepted", c)
+		}
+	}
+}
+
+// A calibrated worker reports its profile's CPU evidence in every PREPARE
+// ack, and the ack holds a copy: changing the caller's value afterwards
+// changes nothing it reports.
+func TestCalibrationEvidenceIsReported(t *testing.T) {
+	strain := 55.5
+	c := &transport.Calibration{HostClass: "c6i-2xl", MeasuredAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), PassPct: 30, StrainPct: &strain}
+	h := newHarness(t, &memPub{}, func(cfg *Config) { cfg.CapacityRPS, cfg.Calibration = 500, c })
+	strain, c.PassPct = 99, 99
+
+	a := h.send(h.prepare("r", 1, 1))
+	expectStatus(t, a, transport.StatusReady)
+	got := a.Calibration
+	if got == nil || got.HostClass != "c6i-2xl" || got.PassPct != 30 || got.StrainPct == nil || *got.StrainPct != 55.5 {
+		t.Errorf("ready ack calibration %+v", got)
+	}
+}
+
+func TestUncalibratedWorkerReportsNoCalibration(t *testing.T) {
+	h := newHarness(t, &memPub{})
+	a := h.send(h.prepare("r", 1, 1))
+	expectStatus(t, a, transport.StatusReady)
+	if a.Calibration != nil {
+		t.Errorf("uncalibrated worker reports %+v", a.Calibration)
+	}
+}
+
+func TestNewRejectsInvalidCalibration(t *testing.T) {
+	nc := startNATS(t)
+	ok := transport.Calibration{HostClass: "c", MeasuredAt: time.Now(), PassPct: 10}
+	bad := ok
+	bad.PassPct = -1
+	for name, cfg := range map[string]Config{
+		"without capacity": {ID: "w1", RateCap: 100, Calibration: &ok},
+		"invalid":          {ID: "w1", RateCap: 100, CapacityRPS: 50, Calibration: &bad},
+	} {
+		w, err := New(cfg, nc, &memPub{})
+		if err == nil {
+			_ = w.Close(context.Background())
+			t.Errorf("%s: accepted", name)
 		}
 	}
 }

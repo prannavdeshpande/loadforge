@@ -29,6 +29,11 @@ type Config struct {
 	// design.md §9); 0 means uncalibrated. A PREPARE above it is refused,
 	// like one above RateCap, and the PREPARE ack reports it.
 	CapacityRPS float64
+	// Calibration is the CPU evidence of the same profile
+	// (calibrate.Profile.Calibration); nil means uncalibrated. Every
+	// PREPARE ack reports it, so the verdict engine can derive this
+	// worker's CPU bounds (design.md §5). It needs CapacityRPS.
+	Calibration *transport.Calibration
 
 	// Zero values take the defaults below. Tests shorten them.
 	DeadManTimeout    time.Duration // safety.DeadManTimeout
@@ -164,6 +169,20 @@ func New(cfg Config, nc *nats.Conn, pub Publisher) (*Worker, error) {
 	cfg.setDefaults()
 	if cfg.CapacityRPS < 0 || math.IsNaN(cfg.CapacityRPS) || math.IsInf(cfg.CapacityRPS, 0) {
 		return nil, fmt.Errorf("worker: calibrated capacity %v must be a non-negative finite number", cfg.CapacityRPS)
+	}
+	if cfg.Calibration != nil {
+		if cfg.CapacityRPS <= 0 {
+			return nil, errors.New("worker: calibration evidence without a calibrated capacity: both come from one profile")
+		}
+		if err := cfg.Calibration.Validate(); err != nil {
+			return nil, fmt.Errorf("worker: %w", err)
+		}
+		c := *cfg.Calibration // the worker's own copy: acks share nothing with the caller
+		if c.StrainPct != nil {
+			strain := *c.StrainPct
+			c.StrainPct = &strain
+		}
+		cfg.Calibration = &c
 	}
 	if cfg.DeadManTimeout >= safety.LeaseTTL {
 		return nil, fmt.Errorf("worker: dead-man timeout %v must be below the lease TTL %v", cfg.DeadManTimeout, safety.LeaseTTL)
@@ -445,6 +464,7 @@ func (w *Worker) prepare(msg *nats.Msg, r *run, c *transport.Command, warm *warm
 		capacity := w.cfg.CapacityRPS
 		ready.CapacityRPS = &capacity // measured; nil (unmeasured) when uncalibrated
 	}
+	ready.Calibration = w.cfg.Calibration // nil when uncalibrated; never modified after New
 	w.reply(msg, r, c, ready)
 	return true
 }
