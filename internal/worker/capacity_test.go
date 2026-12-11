@@ -47,15 +47,19 @@ func TestNewRejectsAnInvalidCapacity(t *testing.T) {
 // changes nothing it reports.
 func TestCalibrationEvidenceIsReported(t *testing.T) {
 	strain := 55.5
-	c := &transport.Calibration{HostClass: "c6i-2xl", MeasuredAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), PassPct: 30, StrainPct: &strain}
+	lag := &transport.LagCalibration{JitterP50US: 20, JitterP99US: 60, JitterP999US: 120, JitterMaxUS: 300, PassP99US: 180}
+	c := &transport.Calibration{HostClass: "c6i-2xl", MeasuredAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), PassPct: 30, StrainPct: &strain, Lag: lag}
 	h := newHarness(t, &memPub{}, func(cfg *Config) { cfg.CapacityRPS, cfg.Calibration = 500, c })
-	strain, c.PassPct = 99, 99
+	strain, c.PassPct, lag.PassP99US = 99, 99, 9999
 
 	a := h.send(h.prepare("r", 1, 1))
 	expectStatus(t, a, transport.StatusReady)
 	got := a.Calibration
 	if got == nil || got.HostClass != "c6i-2xl" || got.PassPct != 30 || got.StrainPct == nil || *got.StrainPct != 55.5 {
 		t.Errorf("ready ack calibration %+v", got)
+	}
+	if got != nil && (got.Lag == nil || got.Lag.PassP99US != 180 || got.Lag.JitterP99US != 60) {
+		t.Errorf("ready ack lag evidence %+v", got.Lag)
 	}
 }
 
@@ -73,9 +77,12 @@ func TestNewRejectsInvalidCalibration(t *testing.T) {
 	ok := transport.Calibration{HostClass: "c", MeasuredAt: time.Now(), PassPct: 10}
 	bad := ok
 	bad.PassPct = -1
+	badLag := ok
+	badLag.Lag = &transport.LagCalibration{JitterP50US: 9, JitterP99US: 1, JitterP999US: 2, JitterMaxUS: 3}
 	for name, cfg := range map[string]Config{
 		"without capacity": {ID: "w1", RateCap: 100, Calibration: &ok},
 		"invalid":          {ID: "w1", RateCap: 100, CapacityRPS: 50, Calibration: &bad},
+		"invalid lag":      {ID: "w1", RateCap: 100, CapacityRPS: 50, Calibration: &badLag},
 	} {
 		w, err := New(cfg, nc, &memPub{})
 		if err == nil {

@@ -30,6 +30,16 @@ type Inputs struct {
 	HasResult bool
 
 	LagP99US *int64 // merged dispatch-lag p99; nil when nothing was released
+	// LagMembers lists every member with its own dispatch-lag p99 and lag
+	// evidence, so each worker is judged against its own bounds as well as
+	// the merged p99 against the run's (design.md §5). LagPerWorker is
+	// false when the result holds only the merged p99 (written before
+	// migration 0009); the P99US fields are then nil. LagOverride is true
+	// when the run's thresholds set a lag bound (OverridesLag): t's lag
+	// bounds then apply to every worker.
+	LagMembers   []MemberLag
+	LagPerWorker bool
+	LagOverride  bool
 
 	Intended int64
 	Dropped  int64
@@ -98,6 +108,10 @@ type Result struct {
 	// they came from; Thresholds' CPU bounds apply only to workers whose
 	// source is override or default.
 	CPUBands []CPUBand `json:"cpu_bands,omitempty"`
+	// LagBands are the dispatch-lag bounds each member was judged against
+	// and where they came from; Thresholds' lag bounds apply to the merged
+	// p99 and to workers whose source is override or default.
+	LagBands []LagBand `json:"lag_bands,omitempty"`
 }
 
 // Detail is the JSON stored in runs.verdict_detail.
@@ -159,15 +173,15 @@ func Evaluate(in Inputs, t Thresholds) (Result, error) {
 		add(Signal{Name: SignalAborted, Verdict: Invalid, Detail: "the run was aborted"})
 	}
 
+	// Each member's lag bounds are recorded whether or not it was measured.
+	r.LagBands = lagBands(in, t)
 	switch {
 	case !in.HasResult:
 		add(unmeasured(SignalLagP99, noResult))
 	case in.LagP99US == nil:
 		add(unmeasured(SignalLagP99, "no request was released"))
 	default:
-		v := *in.LagP99US
-		add(Signal{Name: SignalLagP99, Value: num(float64(v)), Unit: "us",
-			Verdict: lowerIsBetter(float64(v), float64(t.LagP99ValidUS), float64(t.LagP99DegradedUS))})
+		add(lagSignal(in, t, r.LagBands))
 	}
 
 	switch {

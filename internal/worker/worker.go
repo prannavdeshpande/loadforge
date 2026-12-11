@@ -29,10 +29,11 @@ type Config struct {
 	// design.md §9); 0 means uncalibrated. A PREPARE above it is refused,
 	// like one above RateCap, and the PREPARE ack reports it.
 	CapacityRPS float64
-	// Calibration is the CPU evidence of the same profile
+	// Calibration is the CPU and dispatch-lag evidence of the same profile
 	// (calibrate.Profile.Calibration); nil means uncalibrated. Every
 	// PREPARE ack reports it, so the verdict engine can derive this
-	// worker's CPU bounds (design.md §5). It needs CapacityRPS.
+	// worker's CPU and dispatch-lag bounds (design.md §5). It needs
+	// CapacityRPS.
 	Calibration *transport.Calibration
 
 	// Zero values take the defaults below. Tests shorten them.
@@ -181,6 +182,10 @@ func New(cfg Config, nc *nats.Conn, pub Publisher) (*Worker, error) {
 		if c.StrainPct != nil {
 			strain := *c.StrainPct
 			c.StrainPct = &strain
+		}
+		if c.Lag != nil {
+			lag := *c.Lag
+			c.Lag = &lag
 		}
 		cfg.Calibration = &c
 	}

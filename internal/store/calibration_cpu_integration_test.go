@@ -94,7 +94,7 @@ func TestIntegrationResultCPUByWorker(t *testing.T) {
 			samples = 10
 		}
 		return ResultRow{RunID: run, ExpectedSnapshots: 1, ReceivedSnapshots: 1, Counts: Counts{Intended: 10, OK: 10},
-			Hists: h, CPUP95Pct: p95, CPUSamples: samples, CPUP95ByWorker: by}
+			Hists: h, CPUP95Pct: p95, CPUSamples: samples, CPUP95ByWorker: by, LagP99ByWorker: map[string]int64{"w1": 1}}
 	}
 
 	newRun(t, s, "cpu-by", "w1", "w2")
@@ -155,7 +155,7 @@ func TestIntegrationVerdictInputsCalibratedCPU(t *testing.T) {
 	strain := 45.0
 	setup := func(run string, thresholds string) {
 		t.Helper()
-		tok := newRun(t, s, run, "w1", "w2")
+		tok := newRun(t, s, run, "w1", "w2") //nolint:contextcheck // test helper with its own context, like every other newRun call
 		if thresholds != "" {
 			if _, err := s.Pool().Exec(ctx, `UPDATE runs SET thresholds = $2 WHERE id = $1`, run, thresholds); err != nil {
 				t.Fatal(err)
@@ -171,7 +171,7 @@ func TestIntegrationVerdictInputsCalibratedCPU(t *testing.T) {
 		}
 		if _, err := s.PutResult(ctx, ResultRow{RunID: run, ExpectedSnapshots: 1, ReceivedSnapshots: 1,
 			Counts: Counts{Intended: 10, OK: 10}, Hists: h, CPUP95Pct: ptr(65.0), CPUSamples: 20,
-			CPUP95ByWorker: map[string]float64{"w1": 65, "w2": 48}}); err != nil {
+			CPUP95ByWorker: map[string]float64{"w1": 65, "w2": 48}, LagP99ByWorker: map[string]int64{"w1": 1, "w2": 1}}); err != nil {
 			t.Fatal(err)
 		}
 	}

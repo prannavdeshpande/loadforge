@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HdrHistogram/hdrhistogram-go"
+
 	"github.com/loadforge/loadforge/internal/engine"
 	"github.com/loadforge/loadforge/internal/health"
 	"github.com/loadforge/loadforge/internal/runstate"
@@ -438,8 +440,12 @@ func (s *fakeStore) VerdictInputs(_ context.Context, runID string) (health.Input
 	if err != nil {
 		return health.Inputs{}, health.Thresholds{}, err
 	}
+	lagOverride, err := health.OverridesLag(fr.run.Thresholds)
+	if err != nil {
+		return health.Inputs{}, health.Thresholds{}, err
+	}
 	in := health.Inputs{Aborted: fr.run.State == runstate.Aborted, Workers: len(fr.workers), CPUOverride: cpuOverride,
-		CPUMembers: store.CPUMembers(fr.workers)}
+		CPUMembers: store.CPUMembers(fr.workers), LagOverride: lagOverride, LagMembers: store.LagMembers(fr.workers)}
 	commanded := cfg.Rate
 	for _, e := range fr.events {
 		if e.Kind == store.EventRateChange {
@@ -473,6 +479,7 @@ func (s *fakeStore) VerdictInputs(_ context.Context, runID string) (health.Input
 		in.DispatchWindowNS = res.DispatchNSTotal
 		in.CPUP95Percent = res.CPUP95Pct
 		in.CPUPerWorker = store.FillCPUPerWorker(in.CPUMembers, res.CPUP95ByWorker)
+		in.LagPerWorker = store.FillLagPerWorker(in.LagMembers, res.LagP99ByWorker)
 		if res.ExpectedMReqTotal != nil {
 			e := float64(*res.ExpectedMReqTotal) / 1000
 			in.ExpectedReleases = &e
@@ -734,6 +741,7 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 		return
 	}
 	lat, lag := engine.NewHistogram(), engine.NewHistogram()
+	lagBy := map[string]*hdrhistogram.Histogram{}
 	res := store.ResultRow{RunID: runID}
 	var dispatchNS, expectedMReq int64
 	reasons := map[string]transport.StopReason{}
@@ -751,6 +759,12 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 			res.ReceivedSnapshots++
 			lat.Merge(x.Latency)
 			lag.Merge(x.DispatchLag)
+			if x.DispatchLag.TotalCount() > 0 {
+				if lagBy[w.WorkerID] == nil {
+					lagBy[w.WorkerID] = engine.NewHistogram()
+				}
+				lagBy[w.WorkerID].Merge(x.DispatchLag)
+			}
 			res.IntervalNSTotal += x.IntervalNS
 			dispatchNS += x.DispatchNS
 			expectedMReq += x.ExpectedMReq
@@ -774,6 +788,12 @@ func (a *fakeAggregator) maybeFinalize(runID, mode string) {
 	}
 	res.P50, res.P90, res.P99 = lat.ValueAtQuantile(50), lat.ValueAtQuantile(90), lat.ValueAtQuantile(99)
 	res.P999, res.Max, res.LagP99 = lat.ValueAtQuantile(99.9), lat.Max(), lag.ValueAtQuantile(99)
+	for w, h := range lagBy {
+		if res.LagP99ByWorker == nil {
+			res.LagP99ByWorker = map[string]int64{}
+		}
+		res.LagP99ByWorker[w] = h.ValueAtQuantile(99)
+	}
 	a.st.mu.Lock()
 	a.st.results[runID] = res
 	a.st.reasons[runID] = reasons

@@ -554,6 +554,8 @@ Every run ends as `VALID`, `DEGRADED`, or `INVALID`. The worst signal determines
 
 An aborted run is always `INVALID`. An unmeasured signal is `DEGRADED`, never `VALID`. Invalid run numbers remain available as diagnostics rather than headline results.
 
+Worker CPU and dispatch lag are judged per worker. A worker started with a calibration profile gets bounds derived from it, which can only be tighter than the defaults: for dispatch lag, `VALID ≤ min(1 ms, max(200 µs, 2 × the profile's normal lag))`. A per-run threshold override replaces every worker's bounds. Dispatch lag is also judged on the merged p99, and the worse of the two decides. See `docs/design.md` §5.
+
 ---
 
 ## Calibration
@@ -580,7 +582,7 @@ Load it in a worker:
 go run ./cmd/worker -id w1 -max-rate 5000 -profile profile.json
 ```
 
-The profile rejects mismatched CPU count, `GOMAXPROCS`, host profile method, or zero capacity.
+The profile rejects mismatched CPU count, `GOMAXPROCS`, host profile method, or zero capacity. The worker reports the profile's CPU and dispatch-lag evidence in every PREPARE ack, and the verdict derives that worker's bounds from it.
 
 ---
 

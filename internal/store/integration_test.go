@@ -616,7 +616,8 @@ func TestIntegrationResultWrittenOnce(t *testing.T) {
 	}
 	r := ResultRow{RunID: "run-res", ExpectedSnapshots: 10, ReceivedSnapshots: 9, IntervalNSTotal: 9_500_000_000,
 		DispatchNSTotal: ptr(int64(9_000_000_000)), ExpectedMReqTotal: ptr(int64(950_000)),
-		Counts: Counts{Intended: 950, OK: 950}, Hists: hists(1), Percentiles: Percentiles{P50: 1000, Max: 2_000_000}}
+		Counts: Counts{Intended: 950, OK: 950}, Hists: hists(1), Percentiles: Percentiles{P50: 1000, Max: 2_000_000},
+		LagP99ByWorker: map[string]int64{"w1": 40}}
 	if ins, err := s.PutResult(ctx, r); err != nil || !ins {
 		t.Fatalf("put: %v %v", ins, err)
 	}
@@ -631,7 +632,7 @@ func TestIntegrationResultWrittenOnce(t *testing.T) {
 	}
 	if got.ReceivedSnapshots != 9 || got.Max != 2_000_000 || got.IntervalNSTotal != 9_500_000_000 ||
 		got.DispatchNSTotal == nil || *got.DispatchNSTotal != 9_000_000_000 ||
-		got.ExpectedMReqTotal == nil || *got.ExpectedMReqTotal != 950_000 {
+		got.ExpectedMReqTotal == nil || *got.ExpectedMReqTotal != 950_000 || got.LagP99ByWorker["w1"] != 40 {
 		t.Errorf("result = %+v", got)
 	}
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "no-such-run", Hists: hists(1)}); err == nil {

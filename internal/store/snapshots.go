@@ -281,6 +281,12 @@ type ResultRow struct {
 	// and its maximum is CPUP95Pct. Reads nil from a result written before
 	// migration 0008.
 	CPUP95ByWorker map[string]float64
+	// LagP99ByWorker is each member's own dispatch-lag p99, in
+	// microseconds, for the members that released requests (migration
+	// 0009); set exactly when the run released requests. It does not bound
+	// the merged LagP99, which can exceed every value in it. Reads nil from
+	// a result written before migration 0009.
+	LagP99ByWorker map[string]int64
 	// DispatchNSTotal sums the merged snapshots' dispatch windows; nil
 	// means unmeasured, because a merged snapshot had none (design.md §4.5).
 	DispatchNSTotal *int64
@@ -302,6 +308,9 @@ func (s *Store) PutResult(ctx context.Context, r ResultRow) (bool, error) {
 	if err := checkCPUByWorker(r); err != nil {
 		return false, err
 	}
+	if err := checkLagByWorker(r); err != nil {
+		return false, err
+	}
 	if r.DispatchNSTotal != nil && *r.DispatchNSTotal < 0 {
 		return false, fmt.Errorf("store: result %s: negative dispatch_ns_total %d", r.RunID, *r.DispatchNSTotal)
 	}
@@ -314,13 +323,13 @@ func (s *Store) PutResult(ctx context.Context, r ResultRow) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `INSERT INTO run_results (run_id, expected_snapshots, received_snapshots, rejected_snapshots,
 			interval_ns_total, intended, ok, err, timeout, dropped, unfinished, clamped,
 			latency_hist, lag_hist, send_delay_hist, p50_us, p90_us, p99_us, p999_us, max_us, lag_p99_us,
-			cpu_p95_pct, cpu_samples, dispatch_ns_total, expected_mreq_total, cpu_p95_by_worker)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+			cpu_p95_pct, cpu_samples, dispatch_ns_total, expected_mreq_total, cpu_p95_by_worker, lag_p99_by_worker)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
 		ON CONFLICT (run_id) DO NOTHING`,
 		r.RunID, r.ExpectedSnapshots, r.ReceivedSnapshots, r.RejectedSnapshots,
 		r.IntervalNSTotal, r.Intended, r.OK, r.Err, r.Timeout, r.Dropped, r.Unfinished, r.Clamped,
 		r.Latency, r.Lag, r.SendDelay, r.P50, r.P90, r.P99, r.P999, r.Max, r.LagP99,
-		r.CPUP95Pct, r.CPUSamples, r.DispatchNSTotal, r.ExpectedMReqTotal, cpuByWorkerJSON(r.CPUP95ByWorker))
+		r.CPUP95Pct, r.CPUSamples, r.DispatchNSTotal, r.ExpectedMReqTotal, cpuByWorkerJSON(r.CPUP95ByWorker), lagByWorkerJSON(r.LagP99ByWorker))
 	if err != nil {
 		return false, fmt.Errorf("store: put result %s: %w", r.RunID, err)
 	}
@@ -333,11 +342,11 @@ func (s *Store) GetResult(ctx context.Context, runID string) (ResultRow, error) 
 	err := s.pool.QueryRow(ctx, `SELECT run_id, expected_snapshots, received_snapshots, rejected_snapshots,
 			interval_ns_total, intended, ok, err, timeout, dropped, unfinished, clamped,
 			latency_hist, lag_hist, send_delay_hist, p50_us, p90_us, p99_us, p999_us, max_us, lag_p99_us,
-			cpu_p95_pct, cpu_samples, dispatch_ns_total, expected_mreq_total, cpu_p95_by_worker
+			cpu_p95_pct, cpu_samples, dispatch_ns_total, expected_mreq_total, cpu_p95_by_worker, lag_p99_by_worker
 		FROM run_results WHERE run_id = $1`, runID).Scan(&r.RunID, &r.ExpectedSnapshots, &r.ReceivedSnapshots, &r.RejectedSnapshots,
 		&r.IntervalNSTotal, &r.Intended, &r.OK, &r.Err, &r.Timeout, &r.Dropped, &r.Unfinished, &r.Clamped,
 		&r.Latency, &r.Lag, &r.SendDelay, &r.P50, &r.P90, &r.P99, &r.P999, &r.Max, &r.LagP99,
-		&r.CPUP95Pct, &r.CPUSamples, &r.DispatchNSTotal, &r.ExpectedMReqTotal, &r.CPUP95ByWorker)
+		&r.CPUP95Pct, &r.CPUSamples, &r.DispatchNSTotal, &r.ExpectedMReqTotal, &r.CPUP95ByWorker, &r.LagP99ByWorker)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ResultRow{}, fmt.Errorf("%w: result for run %s", ErrNotFound, runID)
 	}
@@ -368,6 +377,42 @@ func checkCPUByWorker(r ResultRow) error {
 		return fmt.Errorf("store: result %s: per-worker CPU p95 %v does not have the run's highest %v", r.RunID, r.CPUP95ByWorker, *r.CPUP95Pct)
 	}
 	return nil
+}
+
+// checkLagByWorker requires a result's per-worker dispatch-lag p99 to be
+// present exactly when requests were released, every key a worker ID and
+// every value a lag a histogram can hold. It does not compare the values
+// with the merged p99: the merged p99 can exceed all of them (each
+// quantile's rank is rounded to the nearest count), and can be below the
+// highest.
+func checkLagByWorker(r ResultRow) error {
+	if r.Intended == 0 {
+		if len(r.LagP99ByWorker) != 0 {
+			return fmt.Errorf("store: result %s: per-worker dispatch-lag p99 without a released request", r.RunID)
+		}
+		return nil
+	}
+	if len(r.LagP99ByWorker) == 0 {
+		return fmt.Errorf("store: result %s: %d requests released but no per-worker dispatch-lag p99", r.RunID, r.Intended)
+	}
+	for w, v := range r.LagP99ByWorker {
+		if err := transport.ValidateID("worker_id", w); err != nil {
+			return fmt.Errorf("store: result %s: per-worker dispatch-lag p99: %w", r.RunID, err)
+		}
+		if v < 0 || v > transport.MaxLagUS {
+			return fmt.Errorf("store: result %s: worker %s dispatch-lag p99 %dµs", r.RunID, w, v)
+		}
+	}
+	return nil
+}
+
+// lagByWorkerJSON is the lag_p99_by_worker column: SQL NULL when there is
+// no per-worker p99.
+func lagByWorkerJSON(m map[string]int64) any {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }
 
 // cpuByWorkerJSON is the cpu_p95_by_worker column: SQL NULL when there is

@@ -200,6 +200,7 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 	expected := ExpectedSeqs(streams)
 	total := NewMerged()
 	cpu := NewCPUStats()
+	lag := NewLagStats()
 	stored := map[string]int64{}
 	var (
 		received int64
@@ -228,6 +229,9 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 			received++
 			stored[r.WorkerID]++
 			cpu.Add(r)
+			if err := lag.Add(r); err != nil {
+				return err
+			}
 			return total.Add(r)
 		}
 		log.Printf("aggregator: run %s: snapshot %s/%d is outside the worker's stream; left out of the result", runID, r.WorkerID, r.Seq)
@@ -272,6 +276,7 @@ func (a *Aggregator) finalize(ctx context.Context, runID string, streams []store
 	return store.ResultRow{
 		CPUP95Pct:         cpuP95,
 		CPUP95ByWorker:    cpuByWorker,
+		LagP99ByWorker:    lag.P99(),
 		CPUSamples:        cpuSamples,
 		DispatchNSTotal:   dispatch,
 		ExpectedMReqTotal: expectedMReq,

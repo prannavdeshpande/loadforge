@@ -361,6 +361,21 @@ func TestIntegrationFullRunWithStall(t *testing.T) {
 	if in.LagP99US != nil {
 		t.Logf("dispatch lag p99 = %dµs", *in.LagP99US)
 	}
+	// Every worker's own dispatch lag is recorded and judged (§5); the
+	// target's stall must not show in any of them.
+	if !in.LagPerWorker || len(in.LagMembers) != len(ids) {
+		t.Errorf("per-worker dispatch lag not recorded: %+v", in.LagMembers)
+	}
+	for _, m := range in.LagMembers {
+		switch {
+		case m.P99US == nil:
+			t.Errorf("worker %s: no dispatch-lag p99", m.WorkerID)
+		case *m.P99US > (25 * time.Millisecond).Microseconds():
+			t.Errorf("worker %s dispatch lag p99 = %dµs: the target's stall was charged to its dispatcher", m.WorkerID, *m.P99US)
+		default:
+			t.Logf("worker %s dispatch lag p99 = %dµs", m.WorkerID, *m.P99US)
+		}
+	}
 	// Worker CPU is measured from the real getrusage readings. All three
 	// workers share this test process, so each reports the whole binary's
 	// CPU; that must still be within the DEGRADED band at 150 req/s.

@@ -125,6 +125,22 @@ func TestMergedResultCarriesTheStall(t *testing.T) {
 	if lag := us(res.LagP99); lag > 25*time.Millisecond {
 		t.Errorf("dispatch lag p99 = %v: the server stall leaked into the dispatcher", lag)
 	}
+	// Nor into either worker's own dispatch lag, which the verdict judges
+	// against that worker's (possibly calibrated) bounds (design.md §5).
+	if len(res.LagP99ByWorker) != len(workers) {
+		t.Errorf("per-worker dispatch-lag p99 %v, want one per worker", res.LagP99ByWorker)
+	}
+	for _, w := range workers {
+		p, ok := res.LagP99ByWorker[w]
+		switch {
+		case !ok:
+			t.Errorf("no dispatch-lag p99 for %s", w)
+		case us(p) > 25*time.Millisecond:
+			t.Errorf("%s dispatch lag p99 = %v: the server stall leaked into its dispatcher", w, us(p))
+		default:
+			t.Logf("%s dispatch lag p99 = %v", w, us(p))
+		}
+	}
 	// Nor into the achieved rate: each worker's dispatch window is its 4s
 	// schedule, so the result's ≈ 8s of windows hold ≈ 800 releases.
 	if res.DispatchNSTotal == nil {

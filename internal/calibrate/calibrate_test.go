@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/loadforge/loadforge/internal/timingtest"
+	"github.com/loadforge/loadforge/internal/transport"
 )
 
 // fakeStepper returns scripted health per rate.
@@ -132,7 +133,8 @@ func validProfile() Profile {
 		MethodVersion: MethodVersion, HostClass: "c6i-2xl", Hostname: "h1", NumCPU: runtime.NumCPU(),
 		GOMAXPROCS: runtime.GOMAXPROCS(0), GoVersion: runtime.Version(), Target: InProcessTarget,
 		MeasuredAt: time.Now().UTC().Truncate(time.Second), CapacityRPS: 4000, Limits: DefaultLimits(),
-		Steps: []Step{{RatePerSec: 4000, Passed: true}},
+		Jitter: Jitter{RatePerSec: 100, DurationMS: 20_000, Intended: 2000, P50US: 30, P99US: 80, P999US: 150, MaxUS: 400},
+		Steps:  []Step{{RatePerSec: 4000, Passed: true}},
 	}
 }
 
@@ -287,6 +289,36 @@ func TestCalibrationEvidence(t *testing.T) {
 				t.Errorf("strain %v, want %v", got.StrainPct, *c.strain)
 			}
 		})
+	}
+}
+
+// The lag evidence is the jitter baseline and the capacity step's lag p99,
+// never a failing step's.
+func TestCalibrationLagEvidence(t *testing.T) {
+	p := rampedProfile(t, func(rate float64) Step {
+		s := healthy(rate)
+		s.LagP99US = int64(rate / 10) // 50, 100, 200µs, then 400µs at 4000
+		if rate >= 4000 {
+			s.LagP99US = 5000
+		}
+		return s
+	})
+	got, err := p.Calibration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := transport.LagCalibration{JitterP50US: 30, JitterP99US: 80, JitterP999US: 150, JitterMaxUS: 400, PassP99US: 200}
+	if got.Lag == nil || *got.Lag != want {
+		t.Errorf("lag evidence %+v, want %+v", got.Lag, want)
+	}
+
+	p.Jitter = Jitter{}
+	if c, err := p.Calibration(); err == nil {
+		t.Errorf("profile without a jitter baseline accepted: %+v", c)
+	}
+	p.Jitter = Jitter{Intended: 10, P50US: 90, P99US: 80, P999US: 150, MaxUS: 400}
+	if c, err := p.Calibration(); err == nil {
+		t.Errorf("profile with unordered jitter accepted: %+v", c)
 	}
 }
 

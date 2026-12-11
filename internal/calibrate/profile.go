@@ -106,9 +106,10 @@ func (p *Profile) Validate() error {
 }
 
 // Calibration is the evidence a worker reports in its PREPARE ack for the
-// verdict engine to derive its CPU bounds (design.md §5, §9): the CPU of
-// the capacity step and, if the ramp stopped because the scheduler fell
-// behind (dispatch lag or drops), the CPU at which it did.
+// verdict engine to derive its CPU and dispatch-lag bounds (design.md §5,
+// §9): the CPU of the capacity step and, if the ramp stopped because the
+// scheduler fell behind (dispatch lag or drops), the CPU at which it did;
+// the jitter baseline; and the dispatch-lag p99 of the capacity step.
 //
 // Each step is judged again against the profile's own limits with the
 // stop rule, rather than by reading its Failed text, and the capacity step
@@ -141,7 +142,13 @@ func (p *Profile) Calibration() (transport.Calibration, error) {
 	if pass.RatePerSec != p.CapacityRPS {
 		return transport.Calibration{}, fmt.Errorf("calibrate: profile for %s: last passing step is %v req/s, capacity says %v", p.HostClass, pass.RatePerSec, p.CapacityRPS)
 	}
-	c := transport.Calibration{HostClass: p.HostClass, MeasuredAt: p.MeasuredAt, PassPct: pass.CPUPercent, StrainPct: strain}
+	if p.Jitter.Intended <= 0 {
+		return transport.Calibration{}, fmt.Errorf("calibrate: profile for %s has no jitter baseline", p.HostClass)
+	}
+	j := p.Jitter
+	c := transport.Calibration{HostClass: p.HostClass, MeasuredAt: p.MeasuredAt, PassPct: pass.CPUPercent, StrainPct: strain,
+		Lag: &transport.LagCalibration{JitterP50US: j.P50US, JitterP99US: j.P99US, JitterP999US: j.P999US, JitterMaxUS: j.MaxUS,
+			PassP99US: pass.LagP99US}}
 	if err := c.Validate(); err != nil {
 		return transport.Calibration{}, fmt.Errorf("calibrate: profile for %s: %w", p.HostClass, err)
 	}
