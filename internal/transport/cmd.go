@@ -239,6 +239,41 @@ type Calibration struct {
 	// which the host's scheduler was seen to fall behind. nil when the ramp
 	// stopped on the CPU bound, never failed, or the step released nothing.
 	StrainPct *float64 `json:"strain_pct,omitempty"`
+	// Lag is the profile's dispatch-lag evidence, from which the verdict
+	// engine derives the worker's dispatch-lag bounds (design.md §5, §9).
+	// nil from a worker that predates it: the default lag bounds apply.
+	Lag *LagCalibration `json:"lag,omitempty"`
+}
+
+// MaxLagUS is the largest dispatch lag a histogram records (60s, CLAUDE.md
+// rule 2). Calibration lag evidence above it cannot have been measured.
+const MaxLagUS = 60_000_000
+
+// LagCalibration is the dispatch-lag evidence of a calibration profile, in
+// microseconds: the jitter baseline (the idle scheduler at a low rate) and
+// the dispatch-lag p99 of the capacity step (the highest rate the worker
+// accepts).
+type LagCalibration struct {
+	JitterP50US  int64 `json:"jitter_p50_us"`
+	JitterP99US  int64 `json:"jitter_p99_us"`
+	JitterP999US int64 `json:"jitter_p999_us"`
+	JitterMaxUS  int64 `json:"jitter_max_us"`
+	PassP99US    int64 `json:"pass_p99_us"`
+}
+
+// Validate checks that every value is a lag a histogram could hold and
+// that the jitter percentiles are ordered.
+func (l *LagCalibration) Validate() error {
+	for _, v := range []int64{l.JitterP50US, l.JitterP99US, l.JitterP999US, l.JitterMaxUS, l.PassP99US} {
+		if v < 0 || v > MaxLagUS {
+			return fmt.Errorf("transport: calibration lag %dµs outside [0, %dµs]", v, MaxLagUS)
+		}
+	}
+	if l.JitterP50US > l.JitterP99US || l.JitterP99US > l.JitterP999US || l.JitterP999US > l.JitterMaxUS {
+		return fmt.Errorf("transport: calibration jitter p50 %d ≤ p99 %d ≤ p999 %d ≤ max %d does not hold",
+			l.JitterP50US, l.JitterP99US, l.JitterP999US, l.JitterMaxUS)
+	}
+	return nil
 }
 
 // Validate checks a calibration's shape.
@@ -254,6 +289,9 @@ func (c *Calibration) Validate() error {
 	}
 	if c.StrainPct != nil && !nonNegative(*c.StrainPct) {
 		return fmt.Errorf("transport: calibration strain_pct %v must be a non-negative finite number", *c.StrainPct)
+	}
+	if c.Lag != nil {
+		return c.Lag.Validate()
 	}
 	return nil
 }

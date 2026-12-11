@@ -76,7 +76,9 @@ type RunWorker struct {
 	ClockOffsetErrNS *int64
 	CapacityRPS      *float64 // nil = unmeasured
 	// Calibration is the CPU evidence of the profile the worker reported in
-	// its PREPARE ack (migration 0008); nil = uncalibrated.
+	// its PREPARE ack (migration 0008), with its dispatch-lag evidence
+	// (migration 0009; Lag nil when the ack carried none); nil =
+	// uncalibrated.
 	Calibration *transport.Calibration
 	FinalSeq    *uint64 // nil until the STOP ack reports it
 	StopDetail  string
@@ -241,18 +243,27 @@ func (s *Store) RecordPrepareAck(ctx context.Context, runID string, fenceToken u
 		hostClass          *string
 		measuredAt         *time.Time
 		passPct, strainPct *float64
+		jitter             [4]*int64 // p50, p99, p999, max
+		passLag            *int64
 	)
 	if c := a.Calibration; c != nil {
 		if err := c.Validate(); err != nil {
 			return fmt.Errorf("store: PREPARE ack from %s: %w", a.WorkerID, err)
 		}
 		hostClass, measuredAt, passPct, strainPct = &c.HostClass, &c.MeasuredAt, &c.PassPct, c.StrainPct
+		if l := c.Lag; l != nil {
+			jitter = [4]*int64{&l.JitterP50US, &l.JitterP99US, &l.JitterP999US, &l.JitterMaxUS}
+			passLag = &l.PassP99US
+		}
 	}
 	return s.guarded(ctx, runID, fenceToken, func(tx pgx.Tx, _ string) error {
 		if err := updateWorker(ctx, tx, runID, a.WorkerID,
 			`prepare_status = $3, prepare_detail = $4, capacity_rps = $5, calibration_host_class = $6,
-			calibration_measured_at = $7, calibration_pass_pct = $8, calibration_strain_pct = $9`,
-			string(a.Status), a.Detail, a.CapacityRPS, hostClass, measuredAt, passPct, strainPct); err != nil {
+			calibration_measured_at = $7, calibration_pass_pct = $8, calibration_strain_pct = $9,
+			calibration_jitter_p50_us = $10, calibration_jitter_p99_us = $11, calibration_jitter_p999_us = $12,
+			calibration_jitter_max_us = $13, calibration_pass_lag_p99_us = $14`,
+			string(a.Status), a.Detail, a.CapacityRPS, hostClass, measuredAt, passPct, strainPct,
+			jitter[0], jitter[1], jitter[2], jitter[3], passLag); err != nil {
 			return err
 		}
 		return appendEvent(ctx, tx, runID, fenceToken, ackEvent(EventPrepareAck, a), "", "")
@@ -397,7 +408,9 @@ func (s *Store) FinalReasons(ctx context.Context, runID string) (map[string]tran
 func (s *Store) RunWorkers(ctx context.Context, runID string) ([]RunWorker, error) {
 	rows, err := s.pool.Query(ctx, `SELECT worker_id, coalesce(prepare_status, ''), coalesce(prepare_detail, ''),
 			clock_offset_ns, clock_offset_err_ns, capacity_rps, final_seq, coalesce(stop_detail, ''), lost,
-			calibration_host_class, calibration_measured_at, calibration_pass_pct, calibration_strain_pct
+			calibration_host_class, calibration_measured_at, calibration_pass_pct, calibration_strain_pct,
+			calibration_jitter_p50_us, calibration_jitter_p99_us, calibration_jitter_p999_us, calibration_jitter_max_us,
+			calibration_pass_lag_p99_us
 		FROM run_workers WHERE run_id = $1 ORDER BY worker_id`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("store: run workers: %w", err)
@@ -412,13 +425,20 @@ func (s *Store) RunWorkers(ctx context.Context, runID string) ([]RunWorker, erro
 			measuredAt *time.Time
 			passPct    *float64
 			strainPct  *float64
+			jitter     [4]*int64 // p50, p99, p999, max
+			passLag    *int64
 		)
 		if err := rows.Scan(&w.WorkerID, &status, &w.PrepareDetail, &w.ClockOffsetNS, &w.ClockOffsetErrNS, &w.CapacityRPS,
-			&w.FinalSeq, &w.StopDetail, &w.Lost, &hostClass, &measuredAt, &passPct, &strainPct); err != nil {
+			&w.FinalSeq, &w.StopDetail, &w.Lost, &hostClass, &measuredAt, &passPct, &strainPct,
+			&jitter[0], &jitter[1], &jitter[2], &jitter[3], &passLag); err != nil {
 			return nil, err
 		}
 		if hostClass != nil && measuredAt != nil && passPct != nil { // the schema makes these all or none
 			w.Calibration = &transport.Calibration{HostClass: *hostClass, MeasuredAt: *measuredAt, PassPct: *passPct, StrainPct: strainPct}
+			if jitter[0] != nil && jitter[1] != nil && jitter[2] != nil && jitter[3] != nil && passLag != nil { // all or none, too
+				w.Calibration.Lag = &transport.LagCalibration{JitterP50US: *jitter[0], JitterP99US: *jitter[1],
+					JitterP999US: *jitter[2], JitterMaxUS: *jitter[3], PassP99US: *passLag}
+			}
 		}
 		w.PrepareStatus = transport.AckStatus(status)
 		out = append(out, w)

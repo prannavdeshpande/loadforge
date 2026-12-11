@@ -219,10 +219,11 @@ func (s *Store) FinalizeCandidates(ctx context.Context) ([]FinalizeCandidate, er
 
 // VerdictInputs assembles the health signals for a run from Postgres, with
 // the run's thresholds. Worker CPU p95 (each member's own, judged against
-// its override, calibration or default bounds, §5) and the summed dispatch
-// window come from run_results (§4.5); the target rate is the stored config's per-worker
-// rate (constant while RATE is unsupported, §7). Aborted reflects the stored state;
-// a controller about to abort sets it itself.
+// its override, calibration or default bounds, §5), dispatch-lag p99 (the
+// merged one and each member's own, likewise) and the summed dispatch
+// window come from run_results (§4.5); the commanded rate is checked
+// against each final snapshot (targetRateMismatches). Aborted reflects the
+// stored state; a controller about to abort sets it itself.
 func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs, health.Thresholds, error) {
 	run, err := s.GetRun(ctx, runID)
 	if err != nil {
@@ -233,6 +234,10 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 		return health.Inputs{}, health.Thresholds{}, fmt.Errorf("store: run %s: %w", runID, err)
 	}
 	cpuOverride, err := health.OverridesCPU(run.Thresholds)
+	if err != nil {
+		return health.Inputs{}, health.Thresholds{}, fmt.Errorf("store: run %s: %w", runID, err)
+	}
+	lagOverride, err := health.OverridesLag(run.Thresholds)
 	if err != nil {
 		return health.Inputs{}, health.Thresholds{}, fmt.Errorf("store: run %s: %w", runID, err)
 	}
@@ -250,8 +255,10 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 		Aborted:     run.State == runstate.Aborted,
 		Workers:     len(workers),
 		CPUOverride: cpuOverride,
+		LagOverride: lagOverride,
 	}
 	in.CPUMembers = CPUMembers(workers)
+	in.LagMembers = LagMembers(workers)
 	for _, w := range workers {
 		in.ClockOffsetsNS = append(in.ClockOffsetsNS, w.ClockOffsetNS)
 		in.ClockOffsetErrsNS = append(in.ClockOffsetErrsNS, w.ClockOffsetErrNS)
@@ -275,6 +282,7 @@ func (s *Store) VerdictInputs(ctx context.Context, runID string) (health.Inputs,
 		}
 		in.CPUP95Percent = res.CPUP95Pct
 		in.CPUPerWorker = FillCPUPerWorker(in.CPUMembers, res.CPUP95ByWorker)
+		in.LagPerWorker = FillLagPerWorker(in.LagMembers, res.LagP99ByWorker)
 		in.DispatchWindowNS = res.DispatchNSTotal
 		if res.ExpectedMReqTotal != nil {
 			e := float64(*res.ExpectedMReqTotal) / 1000
@@ -307,6 +315,47 @@ func CPUMembers(workers []RunWorker) []health.MemberCPU {
 		out = append(out, m)
 	}
 	return out
+}
+
+// LagMembers lists a run's members with the dispatch-lag evidence each
+// reported in its PREPARE ack, for the dispatch-lag signal (design.md §5).
+// A worker whose ack carried no lag evidence gets the default bounds.
+func LagMembers(workers []RunWorker) []health.MemberLag {
+	out := make([]health.MemberLag, 0, len(workers))
+	for _, w := range workers {
+		m := health.MemberLag{WorkerID: w.WorkerID}
+		if c := w.Calibration; c != nil && c.Lag != nil {
+			m.Calibration = &health.LagCalibration{HostClass: c.HostClass, JitterP99US: c.Lag.JitterP99US, PassP99US: c.Lag.PassP99US}
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// FillLagPerWorker fills each member's own dispatch-lag p99 from the result
+// and reports whether the result recorded them. A result written before
+// migration 0009 has none; one naming a worker that is not a member is not
+// trusted. Either way the verdict judges only the merged p99, and treats
+// the signal as unmeasured if any member has calibrated bounds (design.md
+// §5).
+func FillLagPerWorker(members []health.MemberLag, byWorker map[string]int64) bool {
+	if len(byWorker) == 0 {
+		return false
+	}
+	idx := make(map[string]int, len(members))
+	for i, m := range members {
+		idx[m.WorkerID] = i
+	}
+	for w := range byWorker {
+		if _, ok := idx[w]; !ok {
+			return false
+		}
+	}
+	for w, v := range byWorker {
+		p := v
+		members[idx[w]].P99US = &p
+	}
+	return true
 }
 
 // FillCPUPerWorker fills each member's own CPU p95 from the result and reports

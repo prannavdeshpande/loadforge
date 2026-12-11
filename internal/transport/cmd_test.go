@@ -156,7 +156,8 @@ func TestAckCalibrationRoundTrip(t *testing.T) {
 	strain := 42.5
 	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	in := Ack{WorkerID: "w1", RunID: "run-1", CmdSeq: 1, Status: StatusReady,
-		Calibration: &Calibration{HostClass: "c6i-2xl", MeasuredAt: at, PassPct: 31.25, StrainPct: &strain}}
+		Calibration: &Calibration{HostClass: "c6i-2xl", MeasuredAt: at, PassPct: 31.25, StrainPct: &strain,
+			Lag: &LagCalibration{JitterP50US: 40, JitterP99US: 90, JitterP999US: 300, JitterMaxUS: 900, PassP99US: 250}}}
 	if b, err = json.Marshal(in); err != nil {
 		t.Fatal(err)
 	}
@@ -168,8 +169,27 @@ func TestAckCalibrationRoundTrip(t *testing.T) {
 	if c == nil || c.HostClass != "c6i-2xl" || !c.MeasuredAt.Equal(at) || c.PassPct != 31.25 || c.StrainPct == nil || *c.StrainPct != 42.5 {
 		t.Errorf("round trip: %s -> %+v", b, c)
 	}
+	if l := c.Lag; l == nil || *l != *in.Calibration.Lag {
+		t.Errorf("lag evidence round trip: %s -> %+v", b, l)
+	}
 	if err := c.Validate(); err != nil {
 		t.Errorf("valid calibration: %v", err)
+	}
+}
+
+// An ack from a worker that predates lag evidence decodes with Lag nil, so
+// the verdict falls back to the default lag bounds rather than failing.
+func TestAckCalibrationWithoutLagEvidence(t *testing.T) {
+	var a Ack
+	if err := json.Unmarshal([]byte(`{"worker_id":"w1","run_id":"r","cmd_seq":1,"status":"ready","capacity_rps":100,
+		"calibration":{"host_class":"c","measured_at":"2026-12-01T10:00:00Z","pass_pct":20}}`), &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.Calibration == nil || a.Calibration.Lag != nil {
+		t.Fatalf("calibration %+v", a.Calibration)
+	}
+	if err := a.Calibration.Validate(); err != nil {
+		t.Errorf("calibration without lag evidence: %v", err)
 	}
 }
 
@@ -183,6 +203,12 @@ func TestCalibrationValidateRejects(t *testing.T) {
 		"infinite pass":   {HostClass: "c", MeasuredAt: time.Now(), PassPct: math.Inf(1)},
 		"negative strain": {HostClass: "c", MeasuredAt: time.Now(), PassPct: 10, StrainPct: &neg},
 		"NaN strain":      {HostClass: "c", MeasuredAt: time.Now(), PassPct: 10, StrainPct: &nan},
+		"negative lag": {HostClass: "c", MeasuredAt: time.Now(), PassPct: 10,
+			Lag: &LagCalibration{JitterP50US: 1, JitterP99US: 2, JitterP999US: 3, JitterMaxUS: 4, PassP99US: -1}},
+		"lag beyond the histogram": {HostClass: "c", MeasuredAt: time.Now(), PassPct: 10,
+			Lag: &LagCalibration{JitterP50US: 1, JitterP99US: 2, JitterP999US: 3, JitterMaxUS: MaxLagUS + 1}},
+		"jitter out of order": {HostClass: "c", MeasuredAt: time.Now(), PassPct: 10,
+			Lag: &LagCalibration{JitterP50US: 5, JitterP99US: 2, JitterP999US: 3, JitterMaxUS: 4}},
 	} {
 		if err := c.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)

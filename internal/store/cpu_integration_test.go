@@ -70,7 +70,7 @@ func TestIntegrationVerdictInputsCPU(t *testing.T) {
 	p95 := 72.5
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "cpu-hot", ExpectedSnapshots: 1, ReceivedSnapshots: 1,
 		Counts: Counts{Intended: 10, OK: 10}, Hists: h, CPUP95Pct: &p95, CPUSamples: 30,
-		CPUP95ByWorker: map[string]float64{"w1": p95}}); err != nil {
+		CPUP95ByWorker: map[string]float64{"w1": p95}, LagP99ByWorker: map[string]int64{"w1": 1}}); err != nil {
 		t.Fatal(err)
 	}
 	res, err := s.GetResult(ctx, "cpu-hot")
@@ -91,7 +91,7 @@ func TestIntegrationVerdictInputsCPU(t *testing.T) {
 
 	newRun(t, s, "cpu-none", "w1")
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "cpu-none", ExpectedSnapshots: 1, ReceivedSnapshots: 1,
-		Counts: Counts{Intended: 10, OK: 10}, Hists: h}); err != nil {
+		Counts: Counts{Intended: 10, OK: 10}, Hists: h, LagP99ByWorker: map[string]int64{"w1": 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if in, _, err := s.VerdictInputs(ctx, "cpu-none"); err != nil || in.CPUP95Percent != nil {

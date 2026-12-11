@@ -75,17 +75,25 @@ func floorTenth(v float64) float64 { return math.Floor(v*10+1e-9) / 10 }
 // worker and calibration profiles are ignored for CPU, so an override's
 // VALID bound is never paired with a profile's DEGRADED bound.
 func OverridesCPU(raw json.RawMessage) (bool, error) {
+	return overrides(raw, "cpu_valid", "cpu_degraded")
+}
+
+// overrides reports whether a run's threshold overrides set any of keys.
+func overrides(raw json.RawMessage, keys ...string) (bool, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return false, nil
 	}
-	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &keys); err != nil {
+	var set map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &set); err != nil {
 		return false, fmt.Errorf("health: thresholds: %w", err)
 	}
-	_, v := keys["cpu_valid"]
-	_, d := keys["cpu_degraded"]
-	return v || d, nil
+	for _, k := range keys {
+		if _, ok := set[k]; ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // cpuBands gives every member its bounds, by precedence: the run's

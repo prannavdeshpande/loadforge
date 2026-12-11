@@ -63,8 +63,8 @@ func run() error {
 		if c.StrainPct != nil {
 			strain = fmt.Sprintf("%.1f%%", *c.StrainPct)
 		}
-		log.Printf("worker %s: calibrated capacity %v req/s at %.1f%% CPU, scheduler strain at %s (host class %s, measured %s)",
-			*id, capacity, c.PassPct, strain, p.HostClass, p.MeasuredAt.Format(time.RFC3339))
+		log.Printf("worker %s: calibrated capacity %v req/s at %.1f%% CPU and %dµs dispatch-lag p99 (jitter baseline p99 %dµs), scheduler strain at %s (host class %s, measured %s)",
+			*id, capacity, c.PassPct, c.Lag.PassP99US, c.Lag.JitterP99US, strain, p.HostClass, p.MeasuredAt.Format(time.RFC3339))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -224,7 +224,8 @@ func TestIntegrationVerdictInputs(t *testing.T) {
 	}
 	if _, err := s.PutResult(ctx, ResultRow{RunID: "vin", ExpectedSnapshots: 10, ReceivedSnapshots: 9,
 		Counts: Counts{Intended: 1000, OK: 998, Dropped: 2}, Hists: aggSnapshot("", "", 0, false).Hists,
-		Percentiles: Percentiles{LagP99: 1234}, DispatchNSTotal: ptr(int64(10e9)), ExpectedMReqTotal: ptr(int64(1_000_000))}); err != nil {
+		Percentiles: Percentiles{LagP99: 1234}, LagP99ByWorker: map[string]int64{"w1": 1234, "w2": 900},
+		DispatchNSTotal: ptr(int64(10e9)), ExpectedMReqTotal: ptr(int64(1_000_000))}); err != nil {
 		t.Fatal(err)
 	}
 	in, _, err = s.VerdictInputs(ctx, "vin")
