@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -435,7 +434,7 @@ func TestStallAcrossRateChange_RecordedAtBothRates(t *testing.T) {
 		Rate: 100, Duration: duration,
 		MaxInFlight: 1000, QueueDepth: 0,
 		RequestTimeout: 10 * time.Second, DrainTimeout: 10 * time.Second,
-	}, &HTTPDoer{Client: newClient(t), Method: http.MethodGet, URL: srv.URL})
+	}, newGetDoer(t, srv.URL))
 	if err != nil {
 		t.Fatal(err)
 	}

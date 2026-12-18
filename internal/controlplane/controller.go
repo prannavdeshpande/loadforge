@@ -142,7 +142,10 @@ func (c *Controller) CreateRun(ctx context.Context, req RunRequest) (store.Run, 
 		return store.Run{}, refuse(http.StatusConflict, "run %s already exists", v.id)
 	}
 	keeper := newLeaseKeeper(ctx, c.cfg, c.leases, key, token, acquiredAt)
-	cfgJSON, err := json.Marshal(v.prep)
+	// The stored config, which GET /runs/{id} also serves, has sensitive
+	// header values redacted; the driver keeps the full one in memory for
+	// PREPARE (design.md §3.1).
+	cfgJSON, err := json.Marshal(v.prep.Redact())
 	if err != nil {
 		keeper.close(ctx, true)
 		return store.Run{}, err

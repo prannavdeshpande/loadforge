@@ -442,7 +442,12 @@ func (w *Worker) prepare(msg *nats.Msg, r *run, c *transport.Command, warm *warm
 		MaxIdleConnsPerHost: p.MaxInFlight,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	eng, err := engine.New(cfg, &engine.HTTPDoer{Client: &http.Client{Transport: tr}, Method: p.Method, URL: p.TargetURL})
+	doer, err := engine.NewHTTPDoer(&http.Client{Transport: tr},
+		engine.Request{Method: p.Method, URL: p.TargetURL, Header: p.Headers, Body: p.Body})
+	if err != nil {
+		return refuse(err.Error())
+	}
+	eng, err := engine.New(cfg, doer)
 	if err != nil {
 		return refuse(err.Error())
 	}
@@ -470,6 +475,9 @@ func (w *Worker) prepare(msg *nats.Msg, r *run, c *transport.Command, warm *warm
 		ready.CapacityRPS = &capacity // measured; nil (unmeasured) when uncalibrated
 	}
 	ready.Calibration = w.cfg.Calibration // nil when uncalibrated; never modified after New
+	// Proves to the controller that this worker loaded the request it was
+	// sent, headers and body included (design.md §6.1).
+	ready.RequestDigest = p.RequestDigest()
 	w.reply(msg, r, c, ready)
 	return true
 }

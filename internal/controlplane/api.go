@@ -33,7 +33,9 @@ func (c *Controller) Handler() http.Handler {
 
 func (c *Controller) handleCreate(w http.ResponseWriter, r *http.Request) {
 	var req RunRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	// Large enough for a request body at its limit even when every byte
+	// is JSON-escaped (transport.MaxBodyBytes × 6) plus headers.
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxCreateBytes))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "body: "+err.Error())

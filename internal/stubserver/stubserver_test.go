@@ -3,6 +3,7 @@ package stubserver
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -108,5 +109,45 @@ func TestAdminStallEndpoint(t *testing.T) {
 
 	if took, _ := get(t, srv.URL); took < 250*time.Millisecond {
 		t.Errorf("request after POST d=300ms took %v, want ≈ 300ms", took)
+	}
+}
+
+func TestExpectCountsMatchesAndMismatches(t *testing.T) {
+	stub := New(0)
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+	stub.Expect(Expectation{
+		Method: http.MethodPost, Host: "api.example.test",
+		Header: map[string]string{"Authorization": "Bearer x", "Content-Type": "application/json"},
+		Body:   []byte(`{"a":1}`),
+	})
+	send := func(method, host, auth, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(method, srv.URL+"/x", strings.NewReader(body))
+		req.Host = host
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if s := send(http.MethodPost, "api.example.test", "Bearer x", `{"a":1}`); s != http.StatusOK {
+		t.Errorf("matching request: status %d", s)
+	}
+	for _, c := range [][4]string{
+		{http.MethodPut, "api.example.test", "Bearer x", `{"a":1}`},
+		{http.MethodPost, "other.test", "Bearer x", `{"a":1}`},
+		{http.MethodPost, "api.example.test", "Bearer y", `{"a":1}`},
+		{http.MethodPost, "api.example.test", "Bearer x", `{"a":2}`},
+	} {
+		if s := send(c[0], c[1], c[2], c[3]); s != http.StatusUnprocessableEntity {
+			t.Errorf("%v: status %d, want 422", c, s)
+		}
+	}
+	if m, mm := stub.Counts(); m != 1 || mm != 4 {
+		t.Errorf("counts matched=%d mismatched=%d, want 1 and 4", m, mm)
 	}
 }

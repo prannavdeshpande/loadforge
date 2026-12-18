@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,10 +18,18 @@ import (
 // rate in requests per second; the run's total is RatePerWorker ×
 // len(Workers).
 type RunRequest struct {
-	ID               string          `json:"id,omitempty"`
-	Workers          []string        `json:"workers"`
-	Method           string          `json:"method"`
-	TargetURL        string          `json:"target_url"`
+	ID        string   `json:"id,omitempty"`
+	Workers   []string `json:"workers"`
+	Method    string   `json:"method"`
+	TargetURL string   `json:"target_url"`
+	// Headers are sent with every request. Sensitive values (names
+	// containing auth, token, secret, passw, key, session, cookie or
+	// signature) reach the workers but are redacted in the stored config.
+	Headers map[string]string `json:"headers,omitempty"`
+	// Body is sent with every request: either Body, as UTF-8 text, or
+	// BodyBase64, never both.
+	Body             *string         `json:"body,omitempty"`
+	BodyBase64       *string         `json:"body_base64,omitempty"`
 	RatePerWorker    float64         `json:"rate_per_worker"`
 	DurationMS       int64           `json:"duration_ms"`
 	MaxInFlight      int             `json:"max_in_flight"`
@@ -42,6 +51,14 @@ func refuse(status int, format string, args ...any) *RequestError {
 	return &RequestError{Status: status, Msg: fmt.Sprintf(format, args...)}
 }
 
+// maxCreateBytes bounds a POST /runs body: a request body at
+// transport.MaxBodyBytes fits even if every byte is JSON-escaped as \u00XX.
+const maxCreateBytes = 6*transport.MaxBodyBytes + 1<<20
+
+// prepareHeadroom is kept free below NATS max_payload for the fields that
+// differ between the validation probe and the PREPARE sent.
+const prepareHeadroom = 1 << 10
+
 // validated is a request that passed validation.
 type validated struct {
 	id         string
@@ -61,8 +78,24 @@ func (c *Controller) validate(req RunRequest) (validated, error) {
 		}
 		id = "run-" + hex.EncodeToString(b[:])
 	}
+	var body []byte
+	switch {
+	case req.Body != nil && req.BodyBase64 != nil:
+		return validated{}, refuse(http.StatusBadRequest, "set body or body_base64, not both")
+	case req.Body != nil:
+		body = []byte(*req.Body)
+	case req.BodyBase64 != nil:
+		b, err := base64.StdEncoding.DecodeString(*req.BodyBase64)
+		if err != nil {
+			return validated{}, refuse(http.StatusBadRequest, "body_base64: %v", err)
+		}
+		body = b
+	}
+	if len(body) == 0 {
+		body = nil
+	}
 	prep := transport.Prepare{
-		Workers: req.Workers, Method: req.Method, TargetURL: req.TargetURL,
+		Workers: req.Workers, Method: req.Method, TargetURL: req.TargetURL, Headers: req.Headers, Body: body,
 		Rate: req.RatePerWorker, DurationMS: req.DurationMS, MaxInFlight: req.MaxInFlight, QueueDepth: req.QueueDepth,
 		RequestTimeoutMS: req.RequestTimeoutMS, DrainTimeoutMS: req.DrainTimeoutMS,
 	}
@@ -70,6 +103,17 @@ func (c *Controller) validate(req RunRequest) (validated, error) {
 	probe := transport.Command{Type: transport.CmdPrepare, RunID: id, CmdSeq: 1, FenceToken: 1, Deadline: time.Now(), Prepare: &prep}
 	if err := probe.Validate(); err != nil {
 		return validated{}, refuse(http.StatusBadRequest, "%v", err)
+	}
+	// The PREPARE must fit in one NATS message. The real command differs
+	// from the probe only in a few digits, which prepareHeadroom covers.
+	if c.nc != nil {
+		b, err := json.Marshal(probe)
+		if err != nil {
+			return validated{}, err
+		}
+		if limit := c.nc.MaxPayload() - prepareHeadroom; int64(len(b)) > limit {
+			return validated{}, refuse(http.StatusBadRequest, "the PREPARE command would be %d bytes, over the %d the NATS server accepts", len(b), limit)
+		}
 	}
 	ecfg := engine.Config{
 		Rate: prep.Rate, Duration: time.Duration(prep.DurationMS) * time.Millisecond,

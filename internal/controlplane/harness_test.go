@@ -77,11 +77,17 @@ type harnessOpts struct {
 	noStart  bool
 	cfg      func(*Config)
 	workerFn func(id string, c *worker.Config)
+	// maxPayload, if set, is the NATS server's max_payload.
+	maxPayload int32
 }
 
-func startNATS(t *testing.T) string {
+func startNATS(t *testing.T, maxPayload ...int32) string {
 	t.Helper()
-	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	opts := &server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true}
+	if len(maxPayload) > 0 {
+		opts.MaxPayload = maxPayload[0]
+	}
+	ns, err := server.NewServer(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +119,7 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 	if o.workers == 0 {
 		o.workers = 2
 	}
-	url := startNATS(t)
+	url := startNATS(t, o.maxPayload)
 	stub := stubserver.New(time.Millisecond)
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
@@ -388,6 +394,10 @@ func (r *cmdRecorder) all() []recordedCmd {
 	return append([]recordedCmd(nil), r.cmds...)
 }
 
+// ghostNoDigest, as a scripted ack's RequestDigest, makes a ghost send a
+// ready ack without one, like a worker that predates request digests.
+const ghostNoDigest = "-none-"
+
 // ghost is a scripted worker: it sends heartbeats like a worker and
 // answers commands with whatever reply returns (nil means silence).
 type ghost struct {
@@ -419,6 +429,15 @@ func (h *harness) addGhost(id string, reply func(g *ghost, c transport.Command, 
 		g.mu.Unlock()
 		if a := reply(g, c, n); a != nil {
 			a.WorkerID, a.RunID, a.CmdSeq = id, c.RunID, c.CmdSeq
+			// A ready ack carries the digest of the request received, as a
+			// real worker's does, unless the script set one or asked for
+			// none with ghostNoDigest.
+			switch {
+			case a.RequestDigest == ghostNoDigest:
+				a.RequestDigest = ""
+			case a.RequestDigest == "" && c.Type == transport.CmdPrepare && a.Status == transport.StatusReady:
+				a.RequestDigest = c.Prepare.RequestDigest()
+			}
 			_ = m.Respond(mustJSON(a))
 		}
 	})
