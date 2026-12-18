@@ -70,10 +70,16 @@ func TestMergedResultCarriesTheStall(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			doer, err := engine.NewHTTPDoer(&http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 100}},
+				engine.Request{Method: http.MethodGet, URL: srv.URL})
+			if err != nil {
+				t.Error(err)
+				return
+			}
 			eng, err := engine.New(engine.Config{
 				Rate: 100, Duration: 4 * time.Second, MaxInFlight: 50, QueueDepth: 1000,
 				RequestTimeout: 10 * time.Second, DrainTimeout: 10 * time.Second,
-			}, &engine.HTTPDoer{Client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 100}}, Method: http.MethodGet, URL: srv.URL})
+			}, doer)
 			if err != nil {
 				t.Error(err)
 				return

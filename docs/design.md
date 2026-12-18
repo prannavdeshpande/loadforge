@@ -1,6 +1,6 @@
 # LoadForge design
 
-Status: Phase 4 (control plane), every verdict signal measured (worker CPU, clock offset, dispatch window), mid-run RATE changes with snapshot version 5, worker CPU and dispatch-lag bounds from calibration profiles · Last updated: 2026-12-11
+Status: Phase 4 (control plane), every verdict signal measured (worker CPU, clock offset, dispatch window), mid-run RATE changes with snapshot version 5, worker CPU and dispatch-lag bounds from calibration profiles, configurable request headers and body with secrets redacted from storage · Last updated: 2026-12-14
 
 ## 1. Goals and non-goals
 
@@ -51,7 +51,7 @@ Postgres holds everything that has to be durable or auditable:
 
 | Table | Purpose |
 |---|---|
-| `runs` | Run config, current state, `fence_token`, verdict, `finalize_requested`, `stop_requested_at` (migration 0002, §8.5) |
+| `runs` | Run config (the PREPARE payload with sensitive header values redacted, §6.1), current state, `fence_token`, verdict, `finalize_requested`, `stop_requested_at` (migration 0002, §8.5) |
 | `run_events` | Append-only log of state transitions, commands (logged before they are sent, §3.3), acks, stop requests, rate changes (`rate_change`, `rate_skipped`, §8.1) and recoveries |
 | `run_workers` | Workers joined to a run, their PREPARE ack data (capacity, and the calibration profile's identity and CPU evidence, migration 0008, and its dispatch-lag evidence, migration 0009, §5, §9) and their measured clock offset with its error bound (`clock_offset_err_ns`, migration 0005, §6.1) |
 | `run_seconds` | Per-second merged histogram and counts from the aggregator |
@@ -249,6 +249,19 @@ How each signal is measured (`internal/health`):
 
 Every command carries `{run_id, cmd_seq, fence_token, deadline}`. Every ack carries `{worker_id, run_id, cmd_seq, status, detail}`. Commands and acks are JSON (`internal/transport/cmd.go`).
 
+- **The request:** PREPARE carries `method`, `target_url`, `headers` (an object of name → value) and `body` (base64 in JSON). Every worker sends exactly that on every request (`engine.NewHTTPDoer`). Rules, checked by `transport` on both sides (the controller refuses with 400, a worker NACKs):
+  - At most 64 headers; a name is an RFC 9110 token of at most 256 bytes, and two names may not differ only in case; a value is at most 8 KiB with no control character other than tab; names and values together at most 32 KiB. The method must be a token too.
+  - The client owns `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `Upgrade`, `TE` and `Trailer`, so a run may not set them. `Expect` is refused as well: `100-continue` would make the client wait before sending the body, and the wait would be recorded as latency.
+  - A `Host` header sets the request's Host line only. Dialing (the warm connections), the TLS server name and certificate checks follow `target_url`.
+  - The body is at most 256 KiB, needs a `Content-Type` header, and is refused on `HEAD`. `Content-Length` comes from the body.
+  - An error names the offending header, never its value.
+  - The controller also refuses (400) a run whose PREPARE would not fit in one NATS message, measured against the server's `max_payload` with 1 KiB of headroom.
+  - On a worker, each request clones the header map and reads the shared body bytes through its own reader, so executors share no mutable state and no body bytes are copied. A body and three headers add 8 allocations per request to a GET, independent of the body's size (pinned by `TestHTTPDoerAllocationsDoNotGrowWithBody`).
+- **Secrets.** A header is sensitive when its lower-cased name contains `auth`, `token`, `secret`, `passw`, `key`, `session`, `cookie` or `signature` (`transport.IsSensitiveHeader`). The list is deliberately broad: redacting a header that was not secret only costs audit detail.
+  - Workers get the full values in PREPARE. Everything stored or shown gets `Prepare.Redact()`: those values replaced by `[REDACTED]`, the body kept as it is, and `redacted: true`. That is `runs.config`, and so `GET /runs/{id}`. Commands, acks, events and logs never carry a header value.
+  - A redacted config never validates as a PREPARE, and the driver refuses to send one, so a config read back from Postgres (orphan recovery, §8.6) can never reach a worker. Only the controller that created a run holds its full config, in memory, and only it sends PREPARE.
+  - Not covered: PREPARE crosses NATS in plaintext, so anyone who can subscribe to `lf.run.*.cmd` can read the secrets (§7). The body and `target_url` are stored as given, so a secret in either is stored too; put credentials in headers.
+- **Request digest.** The PREPARE `ready` ack carries `request_digest`, the SHA-256 of a length-prefixed encoding of the method, URL, headers (canonical names, sorted, sensitive values redacted) and body (`Prepare.RequestDigest`). The controller compares it with its own. A `ready` ack whose digest is missing or different is a protocol violation and aborts the run before START, so a worker that did not load exactly the run's request cannot join it. This matters because workers decode commands leniently: one that predates headers and bodies would ignore them and send a bare request, and the run could still look VALID. The digest is required on every run, a plain GET's included. The digest covers no secret value, so it can be stored in the ack's event.
 - **Membership:** PREPARE lists every worker in the run (`workers`). A worker that isn't listed never replies to any of that run's commands, so the controller sees missing acks rather than replies from outsiders.
 - **Run and worker IDs** are 1–64 characters of `[A-Za-z0-9_-]`, because they appear in NATS subjects and in the Kafka key.
 - **Ack status:** `ready` (PREPARE), `armed` (START), `scheduled` (RATE), `stopped` (STOP, with `final_seq`) or `nack` (with `detail`).
@@ -318,6 +331,8 @@ controller                                   workers (all N)
 - **Recovering a run that only needed its verdict.** A run found orphaned in STOPPING with every `final_seq` recorded is aborted (§8.6), although its data may be complete. Resuming finalization and computing the real verdict is possible but would need every recorded ack re-checked; deferred.
 - ~~Exactly-once versus at-least-once snapshot ingestion~~: resolved, at-least-once with deduplication in Postgres (§4.4).
 - ~~Clock-sync requirement for workers~~: resolved, the controller measures each worker's offset with clock probes after PREPARE and the spread is a verdict signal (§5, §6.1). Running chrony (or another NTP client) on worker hosts is still recommended: it is what keeps the spread small, and the probes only report it.
+- **Secrets on NATS.** PREPARE carries request headers, credentials included, in plaintext (§6.1). Production deployments should run NATS with TLS and with authorization that limits `lf.run.*.cmd` to controllers and workers; nothing configures that yet.
+- **Redirects.** The workers' HTTP client follows redirects, as it always has: a 301, 302 or 303 answering a POST is followed as a GET without the body, and Go drops `Authorization` and `Cookie` when following a redirect to a host other than the original or its subdomains. Whether a run should follow redirects at all, or count a 3xx as a result, is undecided.
 - **Clock drift during a run.** Offsets are measured before START and widened by any step up to START. A clock that steps or slews after START no longer affects `t_0`, which is fixed on the monotonic clock then, but it does skew the snapshot interval labels. Those are labels only (§4.2); nothing measures them yet.
 - ~~Whether DEGRADED thresholds should come from each host's calibration profile~~: resolved for worker CPU and dispatch lag, which each PREPARE ack's calibration evidence bounds per worker (§5, §6.1, §9). For lag only the VALID bound moves: a profile measures nothing between the default VALID and DEGRADED bounds.
 - ~~Worker CPU p95 is unmeasured~~: resolved, per-snapshot CPU in snapshot version 3 (§4.3, §4.5).
@@ -331,7 +346,7 @@ controller                                   workers (all N)
 
 ### 8.1 Run driver
 1. **Create** (`POST /runs`): validate the shape (400), the safety limits (422), and that every listed worker sent a heartbeat within 5s naming no run (409). Then draw a fence token, take the lease, and only then insert the PENDING run, so a run never exists without a lease holder. Renewals start at once.
-2. **PREPARING:** heartbeats start (workers arm their dead-man's switch on PREPARE), then PREPARE `cmd_seq=1`. Each ack is recorded as it arrives (`RecordPrepareAck`). Any NACK, an ack with another status (a protocol violation), or a missed deadline aborts.
+2. **PREPARING:** heartbeats start (workers arm their dead-man's switch on PREPARE), then PREPARE `cmd_seq=1` with the full config held in memory (the stored one is redacted, §6.1). Each ack is recorded as it arrives (`RecordPrepareAck`). Any NACK, an ack with another status or a missing or wrong `request_digest` (protocol violations), or a missed deadline aborts.
 3. **Clock probes** to every member (§6.1); a stop request meanwhile aborts, as during PREPARE. Then **READY**, and START `cmd_seq=2` with the barrier (§6.2). All armed: **RUNNING**, and each member's clock offset is recorded with its START clock step.
 4. Wait on the monotonic clock until `t_0 + duration`, or a stop request. Meanwhile, apply rate requests oldest first, found at once if made on this controller and by polling every `StopPoll` otherwise. For each: if `effective_at = now + RateLead` plus `RateAckMargin` would not fall before the end of the run, or the rate breaks the safety limits, record it skipped with the reason (`rate_skipped`) and send nothing. Otherwise take the next `cmd_seq` (logged first), mark the request taken under the fence and log a `rate_change` event with `cmd_seq`, rate and `effective_at`, then send RATE and wait for every `scheduled` ack (§6.1). While it waits, the end of the run and a stop request are handled up to `RateLead − RateAckMargin` late; the workers end their own schedules on time regardless. A request still pending at STOP is never sent.
 5. **STOPPING:** STOP with the next `cmd_seq`. Each `stopped` ack's `final_seq` is recorded once (`RecordStopAck`; a contradiction is a protocol violation and the run continues to its now-INVALID verdict). A NACK or a missed deadline aborts. Heartbeats stop once every worker has acked.
@@ -353,14 +368,14 @@ After every STOP ack the driver waits for `run_results`. If the aggregator has n
 ### 8.5 HTTP API
 | Endpoint | Behaviour |
 |---|---|
-| `POST /runs` | Body: `id` (optional), `workers`, `method`, `target_url`, `rate_per_worker`, `duration_ms`, `max_in_flight`, `queue_depth`, `request_timeout_ms`, `drain_timeout_ms`, `thresholds`. The rate is **per worker**; the stored config is the PREPARE payload. 202 with the run's ID. |
+| `POST /runs` | Body: `id` (optional), `workers`, `method`, `target_url`, `headers` (optional), `body` (optional UTF-8 text) or `body_base64` (optional, never both), `rate_per_worker`, `duration_ms`, `max_in_flight`, `queue_depth`, `request_timeout_ms`, `drain_timeout_ms`, `thresholds`. The rate is **per worker**; the stored config is the PREPARE payload with sensitive header values redacted (§6.1). The body may be up to 6 × 256 KiB + 1 MiB, so a request body at its limit fits even fully JSON-escaped. 202 with the run's ID. |
 | `POST /runs/{id}/rate` | Body: `rate_per_worker`. 202 with `rate_request_id`. Writes a `run_rate_requests` row **without a fence**, like a stop request, so any controller instance can take it; the driver applies it (§8.1), and the run's events show whether it was sent (`rate_change`) or skipped (`rate_skipped`). 400 for a bad body or rate, 404 unknown, 409 if the run is not RUNNING, 422 if the rate breaks the safety limits or exceeds a member's calibrated capacity (refused here so a worker's NACK does not abort the run). |
 | `POST /runs/{id}/stop` | 202. Writes `runs.stop_requested_at` **without a fence** (drawing a token would fence out the driver); any controller instance can take it. The driver sees it at once if local, else within 1s by polling, logs a fenced `stop_requested` event, and stops: RUNNING → STOPPING → COMPLETED, or ABORTED before START. 404 unknown, 409 terminal. |
 | `GET /runs/{id}` | State, config, workers, events. **Results only once the run has its verdict**, always carrying it; an INVALID run's numbers are under `diagnostics`, never `results`. |
 | `GET /runs/{id}/live` | The aggregator's Redis progress hash, falling back to `store.RunProgress`. Always `provisional: true, verdict: "PENDING"`, whatever the cache holds; the verdict is only read from Postgres. |
 
 ### 8.6 Orphan recovery and shutdown
-- **Orphan sweep**, at startup and every LeaseTTL: each non-terminal run with no lease holder (its controller crashed, or gave the run up after losing its lease) is taken under a new, higher token. The controller writes `recovered`, continues at `MaxCmdSeq + 1`, sends STOP (workers that restarted stay silent, which is tolerated), sets `finalize_requested` and records ABORTED / INVALID. This includes a run found in STOPPING whose STOP acks were all recorded: it is aborted rather than finalized (a deliberate choice, see §7).
+- **Orphan sweep**, at startup and every LeaseTTL: each non-terminal run with no lease holder (its controller crashed, or gave the run up after losing its lease) is taken under a new, higher token. Recovery reads the run's redacted config, which is enough to stop it but can never be sent as a PREPARE (§6.1). The controller writes `recovered`, continues at `MaxCmdSeq + 1`, sends STOP (workers that restarted stay silent, which is tolerated), sets `finalize_requested` and records ABORTED / INVALID. This includes a run found in STOPPING whose STOP acks were all recorded: it is aborted rather than finalized (a deliberate choice, see §7).
 - **SIGTERM:** the controller aborts every run it drives with reason `controller_shutdown` (STOP, then ABORTED / INVALID), within `-shutdown-timeout`.
 
 ## 9. Calibration (`internal/calibrate`, `cmd/calibrate run`)

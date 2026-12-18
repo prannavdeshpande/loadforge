@@ -268,6 +268,12 @@ func (d *driver) beforeStart(rctx context.Context) (context.Context, func()) {
 }
 
 func (d *driver) prepare(ctx, rctx context.Context) error {
+	// A config read back from Postgres has its secrets redacted. Only a
+	// run created on this controller holds the full one, and only it sends
+	// PREPARE; recovery never does (design.md §8.6).
+	if d.prep.Redacted {
+		return aborting("refusing to send PREPARE from a redacted config")
+	}
 	fctx, done := d.beforeStart(rctx)
 	defer done()
 	seq, err := d.newCommand(ctx, transport.CmdPrepare)
@@ -278,6 +284,7 @@ func (d *driver) prepare(ctx, rctx context.Context) error {
 	deadline := time.Now().Add(d.cfg.PrepareTimeout)
 	cmd := transport.Command{Type: transport.CmdPrepare, RunID: d.runID, CmdSeq: seq, FenceToken: d.fence,
 		Deadline: deadline, Prepare: &d.prep}
+	digest := d.prep.RequestDigest()
 	var stop error
 	res, err := fanout(fctx, d.c.nc, d.cfg, cmd, d.members, deadline, func(a transport.Ack) bool {
 		// The worker's own description of its profile sets its CPU bounds
@@ -289,6 +296,13 @@ func (d *driver) prepare(ctx, rctx context.Context) error {
 		switch {
 		case calibErr != nil:
 			stop = d.violation(ctx, a, "PREPARE ack carries malformed calibration: %v", calibErr)
+		// A worker that did not load exactly this request, such as one that
+		// predates headers and bodies and ignored them, would measure a
+		// different workload (design.md §6.1).
+		case a.Status == transport.StatusReady && a.RequestDigest == "":
+			stop = d.violation(ctx, a, "PREPARE ack carries no request_digest")
+		case a.Status == transport.StatusReady && a.RequestDigest != digest:
+			stop = d.violation(ctx, a, "PREPARE ack request_digest %.16s… does not match the run's %.16s…", a.RequestDigest, digest)
 		case a.Status == transport.StatusReady, a.Status == transport.StatusNack:
 			if werr := d.write(ctx, func(ctx context.Context) error { return d.c.st.RecordPrepareAck(ctx, d.runID, d.fence, a) }); werr != nil {
 				stop = werr

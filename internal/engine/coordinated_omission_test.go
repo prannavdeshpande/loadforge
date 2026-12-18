@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,13 +31,18 @@ const (
 )
 
 func startStalledServer(t *testing.T, t0 time.Time) *httptest.Server {
+	srv, _ := startStalledStub(t, t0)
+	return srv
+}
+
+func startStalledStub(t *testing.T, t0 time.Time) (*httptest.Server, *stubserver.Server) {
 	t.Helper()
 	stub := stubserver.New(coLatency)
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
 	timer := time.AfterFunc(time.Until(t0.Add(coStallAt)), func() { stub.Stall(coStall) })
 	t.Cleanup(func() { timer.Stop() })
-	return srv
+	return srv, stub
 }
 
 func newClient(t *testing.T) *http.Client {
@@ -72,20 +78,47 @@ func TestOpenLoop_TwoSecondStallAppearsInTail(t *testing.T) {
 		{"in-flight cap reached", 50, 1000},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			testStallAppearsInTail(t, c.maxInFlight, c.queueDepth)
+			testStallAppearsInTail(t, c.maxInFlight, c.queueDepth, false)
 		})
 	}
 }
 
-func testStallAppearsInTail(t *testing.T, maxInFlight, queueDepth int) {
+// TestOpenLoop_TwoSecondStallAppearsInTail_POSTBody is the standard stall
+// with a JSON body and headers on every request, under the in-flight cap:
+// ~150 requests wait in the local queue during the stall, each holding its
+// own reader over the shared body. The stall must show in the tail exactly
+// as for a GET, and every request must reach the server intact.
+func TestOpenLoop_TwoSecondStallAppearsInTail_POSTBody(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs for ~6s")
+	}
+	timingtest.Exclusive(t) // asserts on dispatch lag: never alongside another such test
+	testStallAppearsInTail(t, 50, 1000, true)
+}
+
+func testStallAppearsInTail(t *testing.T, maxInFlight, queueDepth int, post bool) {
 	t0 := time.Now().Add(100 * time.Millisecond)
-	srv := startStalledServer(t, t0)
+	srv, stub := startStalledStub(t, t0)
+
+	var doer Doer = newGetDoer(t, srv.URL)
+	if post {
+		body := []byte(`{"query":"` + strings.Repeat("x", 4<<10) + `"}`)
+		stub.Expect(stubserver.Expectation{
+			Method: http.MethodPost, Host: "api.example.test", Body: body,
+			Header: map[string]string{"Authorization": "Bearer t0k3n", "Content-Type": "application/json", "X-Request-Tag": "loadforge"},
+		})
+		d, err := NewHTTPDoer(newClient(t), postRequest(srv.URL, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		doer = d
+	}
 
 	e, err := New(Config{
 		Rate: coRate, Duration: coDuration,
 		MaxInFlight: maxInFlight, QueueDepth: queueDepth,
 		RequestTimeout: 10 * time.Second, DrainTimeout: 10 * time.Second,
-	}, &HTTPDoer{Client: newClient(t), Method: http.MethodGet, URL: srv.URL})
+	}, doer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,6 +132,11 @@ func testStallAppearsInTail(t *testing.T, maxInFlight, queueDepth int) {
 	want := int64(coRate * coDuration / time.Second)
 	if res.Intended != want || res.OK != want {
 		t.Errorf("intended=%d ok=%d, want %d each: requests were skipped or failed", res.Intended, res.OK, want)
+	}
+	if post {
+		if m, mm := stub.Counts(); m != want || mm != 0 {
+			t.Errorf("server saw %d intact requests and %d altered, want %d and 0", m, mm, want)
+		}
 	}
 	if p99 := p(res.Latency, 99); p99 < 1800*time.Millisecond {
 		t.Errorf("latency p99 = %v, want ≥ 1.8s: the 2s stall is hidden", p99)
@@ -140,7 +178,7 @@ func TestClosedLoop_HidesStall_Contrast(t *testing.T) {
 	timingtest.Exclusive(t) // asserts on dispatch lag: never alongside another such test
 	t0 := time.Now().Add(100 * time.Millisecond)
 	srv := startStalledServer(t, t0)
-	doer := &HTTPDoer{Client: newClient(t), Method: http.MethodGet, URL: srv.URL}
+	doer := newGetDoer(t, srv.URL)
 	h := NewHistogram()
 
 	time.Sleep(time.Until(t0))
@@ -202,7 +240,7 @@ func testGracefulStopDuringStall(t *testing.T, maxInFlight, queueDepth int) {
 		Rate: coRate, Duration: time.Hour,
 		MaxInFlight: maxInFlight, QueueDepth: queueDepth,
 		RequestTimeout: 10 * time.Second, DrainTimeout: 10 * time.Second,
-	}, &HTTPDoer{Client: newClient(t), Method: http.MethodGet, URL: srv.URL})
+	}, newGetDoer(t, srv.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +319,7 @@ func TestStallAtEndOfRun_DrainDoesNotLowerAchievedRate(t *testing.T) {
 		Rate: coRate, Duration: duration,
 		MaxInFlight: 1000, QueueDepth: 0,
 		RequestTimeout: 10 * time.Second, DrainTimeout: 10 * time.Second,
-	}, &HTTPDoer{Client: newClient(t), Method: http.MethodGet, URL: srv.URL})
+	}, newGetDoer(t, srv.URL))
 	if err != nil {
 		t.Fatal(err)
 	}

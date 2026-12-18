@@ -74,6 +74,15 @@ type Prepare struct {
 
 	Method    string `json:"method"`
 	TargetURL string `json:"target_url"`
+	// Headers are sent with every request; a "Host" header sets the
+	// request's Host. Body, if set, is sent with every request and needs a
+	// Content-Type header. Bounds and rules: request.go, design.md §6.1.
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    []byte            `json:"body,omitempty"`
+	// Redacted marks a stored copy whose sensitive header values were
+	// replaced (Prepare.Redact). Such a copy is never valid as a command,
+	// so a config read back from Postgres cannot be sent to workers.
+	Redacted bool `json:"redacted,omitempty"`
 
 	Rate             float64 `json:"rate"` // per worker, requests per second
 	DurationMS       int64   `json:"duration_ms"`
@@ -169,8 +178,14 @@ func (p *Prepare) validate() error {
 		}
 		seen[w] = true
 	}
+	if p.Redacted {
+		return errors.New("transport: PREPARE carries a redacted config; a stored config is never sent")
+	}
 	if p.Method == "" {
 		return errors.New("transport: PREPARE without method")
+	}
+	if err := p.validateRequest(); err != nil {
+		return err
 	}
 	u, err := url.Parse(p.TargetURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -213,6 +228,10 @@ type Ack struct {
 	// loaded, from which the verdict engine derives the worker's CPU bounds
 	// (design.md §5, §9). null means uncalibrated: the default bounds apply.
 	Calibration *Calibration `json:"calibration"`
+	// PREPARE (ready) only: Prepare.RequestDigest of the request the worker
+	// loaded. The controller aborts the run if a ready ack's digest is
+	// missing or differs from its own (design.md §6.1).
+	RequestDigest string `json:"request_digest,omitempty"`
 
 	// START (armed) only: how far the worker's wall clock moved against its
 	// monotonic clock between the first clock probe it answered for the run

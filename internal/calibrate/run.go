@@ -50,10 +50,14 @@ type measured struct {
 }
 
 func (s *EngineStepper) run(ctx context.Context, rate float64, d time.Duration) (measured, error) {
+	doer, err := engine.NewHTTPDoer(s.httpClient(), engine.Request{Method: s.Method, URL: s.URL})
+	if err != nil {
+		return measured{}, err
+	}
 	eng, err := engine.New(engine.Config{
 		Rate: rate, Duration: d, MaxInFlight: s.MaxInFlight, QueueDepth: s.QueueDepth,
 		RequestTimeout: s.RequestTimeout, DrainTimeout: s.RequestTimeout + time.Second,
-	}, &engine.HTTPDoer{Client: s.httpClient(), Method: s.Method, URL: s.URL})
+	}, doer)
 	if err != nil {
 		return measured{}, err
 	}
