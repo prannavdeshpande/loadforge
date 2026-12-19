@@ -378,7 +378,11 @@ func TestRateRefusals(t *testing.T) {
 	}{
 		{"passed", 300, time.Now().Add(-time.Millisecond), "passed"},
 		{"before t0", 300, t0.Add(-time.Millisecond), "before start_at"},
-		{"after the end", 300, t0.Add(5 * time.Second), "end of the run"},
+		// 1ms past the end, mirroring "before t0": the worker converts the
+		// wall-clock effective_at to monotonic time on receipt (worker.go),
+		// which can land a few hundred ns early, so exactly t0+5s may be
+		// accepted as just inside the run.
+		{"after the end", 300, t0.Add(5*time.Second + time.Millisecond), "end of the run"},
 		{"over the rate cap", 20_000, t0.Add(time.Second), "exceeds"},
 		{"over capacity", 600, t0.Add(time.Second), "calibrated capacity"},
 	} {
