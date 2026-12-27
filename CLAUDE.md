@@ -9,7 +9,7 @@ We use plain Go and Docker commands; there is no Makefile.
 | Step | Command |
 |---|---|
 | Unit tests | `go test -race ./...` (add `-short` to skip the ~25s coordinated-omission tests while iterating) |
-| Lint | `gofmt -l .` (must print nothing), `go vet ./...`, `GOTOOLCHAIN=go1.23.0 go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.61.0 run ./...` |
+| Lint | `gofmt -l .` (must print nothing), `go vet ./...`, `GOTOOLCHAIN=go1.27.5 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...` |
 | Start stack | `docker compose -f deploy/compose/docker-compose.yml up -d --wait`, then create the topic: `docker compose -f deploy/compose/docker-compose.yml exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 --create --if-not-exists --topic loadforge.hdr.snapshots --partitions 12 --replication-factor 1` |
 | Integration tests | `go test -race -tags=integration ./...` (start the stack first) |
 | Stop stack | `docker compose -f deploy/compose/docker-compose.yml down -v --remove-orphans` (**deletes its volumes**) |

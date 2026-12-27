@@ -1,7 +1,13 @@
+# golangci-lint v2 format (migrated from v1 with `golangci-lint migrate`).
+version: "2"
+
 run:
   timeout: 5m
 
 linters:
+  # "standard" is errcheck, govet, ineffassign, staticcheck and unused; they
+  # are listed again under enable so the full set is visible here.
+  default: standard
   enable:
     - errcheck
     - govet
@@ -12,3 +18,38 @@ linters:
     - bodyclose
     - contextcheck
     - errorlint
+  settings:
+    staticcheck:
+      # v2's staticcheck also runs the old gosimple/stylecheck and quickfix
+      # checks. QF1008 (drop an embedded field from a selector) is style
+      # only, and the explicit selectors (r.Hists.Lag) are clearer; v1 never
+      # ran it. The rest of v2's default set stays on.
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        - -QF1008
+  exclusions:
+    generated: lax
+    # The presets reproduce v1's default exclusions.
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+
+formatters:
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$

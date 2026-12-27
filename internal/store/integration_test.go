@@ -585,8 +585,8 @@ func TestIntegrationRunSecondsUpsertIsMonotonic(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)
 	newRun(t, s, "run-sec")
-	sec := func(merged int, ok int64) SecondRow {
-		return SecondRow{RunID: "run-sec", Seq: 0, SnapshotsMerged: merged, Counts: Counts{OK: ok}, Hists: hists(byte(merged)),
+	sec := func(merged byte, ok int64) SecondRow {
+		return SecondRow{RunID: "run-sec", Seq: 0, SnapshotsMerged: int(merged), Counts: Counts{OK: ok}, Hists: hists(merged),
 			Percentiles: Percentiles{P99: ok}}
 	}
 	if w, err := s.UpsertSecond(ctx, sec(2, 200)); err != nil || !w {
