@@ -1,6 +1,6 @@
 // Command worker generates open-loop load and emits per-second HDR snapshots.
 //
-//	worker -id w1 -max-rate 5000 [-profile profile.json] [-nats nats://localhost:4222] [-kafka localhost:9092]
+//	worker -id w1 -max-rate 5000 [-profile profile.json] [-nats nats://localhost:4222] [-nats-ca ca.crt] [-nats-nkey w1.nk] [-kafka localhost:9092]
 package main
 
 import (
@@ -15,9 +15,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nats-io/nats.go"
-
 	"github.com/loadforge/loadforge/internal/calibrate"
+	"github.com/loadforge/loadforge/internal/natsconn"
 	"github.com/loadforge/loadforge/internal/safety"
 	"github.com/loadforge/loadforge/internal/transport"
 	"github.com/loadforge/loadforge/internal/worker"
@@ -32,7 +31,7 @@ func main() {
 func run() error {
 	id := flag.String("id", "", "worker ID, 1-64 characters of [A-Za-z0-9_-] (required)")
 	maxRate := flag.Float64("max-rate", 0, "highest per-worker rate in req/s this worker accepts (required)")
-	natsURL := flag.String("nats", nats.DefaultURL, "NATS server URL")
+	natsCfg := natsconn.RegisterFlags(flag.CommandLine)
 	brokers := flag.String("kafka", "localhost:9092", "comma-separated Kafka bootstrap brokers")
 	shutdown := flag.Duration("shutdown-timeout", 30*time.Second, "how long SIGTERM waits for the run to drain before aborting it")
 	profilePath := flag.String("profile", "", "calibration profile from `calibrate run -out` for this host; without it, capacity is reported unmeasured")
@@ -84,13 +83,7 @@ func run() error {
 
 	// While NATS is unreachable no controller heartbeat arrives, so the
 	// dead-man's switch stops any run; reconnecting does not restart it.
-	nc, err := nats.Connect(*natsURL,
-		nats.Name("loadforge-worker-"+*id),
-		nats.MaxReconnects(-1),
-		nats.ReconnectWait(time.Second),
-		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) { log.Printf("worker %s: NATS disconnected: %v", *id, err) }),
-		nats.ReconnectHandler(func(*nats.Conn) { log.Printf("worker %s: NATS reconnected", *id) }),
-	)
+	nc, err := natsconn.Connect(*natsCfg, "loadforge-worker-"+*id)
 	if err != nil {
 		return err
 	}
@@ -100,7 +93,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	log.Printf("worker %s: ready (NATS %s, Kafka %s, max %v req/s)", *id, *natsURL, *brokers, *maxRate)
+	if err := natsconn.CheckPermissions(nc); err != nil {
+		_ = w.Close(ctx)
+		return err
+	}
+	log.Printf("worker %s: ready (NATS %s, Kafka %s, max %v req/s)", *id, nc.ConnectedUrlRedacted(), *brokers, *maxRate)
 
 	<-ctx.Done()
 	log.Printf("worker %s: shutting down", *id)

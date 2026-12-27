@@ -52,6 +52,8 @@ The Jenkinsfile is always read from `main`, and its Checkout stage validates `BR
 - `internal/runstate`: run state machine, persisted in Postgres
 - `internal/safety`: dead-man's switch, rate caps, abort paths
 - `internal/transport`: NATS command protocol and Kafka snapshot codec
+- `internal/natsconn`: NATS connection for controller and workers, with optional TLS and NKey (`docs/design.md` §6.4)
+- `internal/natstest`: in-process NATS running the shipped `deploy/nats/nats.conf`
 - `internal/store`: Postgres repositories, migrations, Redis leases
 
 ## Non-negotiable rules

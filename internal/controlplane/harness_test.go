@@ -13,6 +13,8 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
+	"github.com/loadforge/loadforge/internal/natsconn"
+	"github.com/loadforge/loadforge/internal/natstest"
 	"github.com/loadforge/loadforge/internal/runstate"
 	"github.com/loadforge/loadforge/internal/store"
 	"github.com/loadforge/loadforge/internal/stubserver"
@@ -57,7 +59,8 @@ func testConfig() Config {
 
 type harness struct {
 	t      *testing.T
-	url    string // NATS
+	url    string // NATS, unless secure is set
+	secure *natstest.Server
 	nc     *nats.Conn
 	cfg    Config
 	st     *fakeStore
@@ -79,6 +82,9 @@ type harnessOpts struct {
 	workerFn func(id string, c *worker.Config)
 	// maxPayload, if set, is the NATS server's max_payload.
 	maxPayload int32
+	// nats, if set, is the secured server to use: the controller and each
+	// worker connect as themselves.
+	nats *natstest.Server
 }
 
 func startNATS(t *testing.T, maxPayload ...int32) string {
@@ -119,7 +125,10 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 	if o.workers == 0 {
 		o.workers = 2
 	}
-	url := startNATS(t, o.maxPayload)
+	var url string
+	if o.nats == nil {
+		url = startNATS(t, o.maxPayload)
+	}
 	stub := stubserver.New(time.Millisecond)
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
@@ -128,8 +137,9 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 	if o.cfg != nil {
 		o.cfg(&cfg)
 	}
-	h := &harness{t: t, url: url, nc: connect(t, url), cfg: cfg, st: newFakeStore(), leases: newFakeLeaser(cfg.LeaseTTL),
+	h := &harness{t: t, url: url, secure: o.nats, cfg: cfg, st: newFakeStore(), leases: newFakeLeaser(cfg.LeaseTTL),
 		stub: stub, target: srv.URL, workers: map[string]*worker.Worker{}, wconns: map[string]*nats.Conn{}, pubs: map[string]*memPub{}}
+	h.nc = h.connectAs("controller")
 	h.agg = &fakeAggregator{st: h.st, pubs: h.pubs, mode: "auto"}
 	stop := make(chan struct{})
 	go h.agg.loop(stop)
@@ -145,6 +155,20 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 	return h
 }
 
+// connectAs opens the connection of "controller" or of a worker.
+func (h *harness) connectAs(who string) *nats.Conn {
+	h.t.Helper()
+	if h.secure == nil {
+		return connect(h.t, h.url)
+	}
+	nc, err := natsconn.Connect(h.secure.Client(who), who)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(nc.Close)
+	return nc
+}
+
 func (h *harness) addWorker(id string, fn func(string, *worker.Config)) {
 	h.t.Helper()
 	wc := worker.Config{
@@ -154,7 +178,7 @@ func (h *harness) addWorker(id string, fn func(string, *worker.Config)) {
 	if fn != nil {
 		fn(id, &wc)
 	}
-	nc := connect(h.t, h.url)
+	nc := h.connectAs(id)
 	pub := &memPub{}
 	w, err := worker.New(wc, nc, pub)
 	if err != nil {

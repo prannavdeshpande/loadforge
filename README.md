@@ -484,6 +484,19 @@ Worker command handling, open-loop engine lifecycle, snapshot emission, heartbea
 | `warmup.go` | HTTP transport warm-up pool used during PREPARE. |
 | `warmup_test.go` | Warm-up behavior and timeout tests. |
 
+### `internal/natsconn/`
+
+| File | Purpose |
+|---|---|
+| `natsconn.go` | Shared NATS connection for the controller and workers: TLS, NKey authentication, reconnects, and the startup permission check. |
+| `natsconn_test.go` | TLS refusal, no-downgrade, and shipped-permission tests. |
+
+### `internal/natstest/`
+
+| File | Purpose |
+|---|---|
+| `natstest.go` | Runs an in-process NATS server from `deploy/nats/nats.conf` for tests. |
+
 ### `internal/kafkatest/`
 
 | File | Purpose |
@@ -502,6 +515,22 @@ Starts the local infrastructure:
 | `redis` | Ephemeral Redis 7.4 leases/progress on port `6379`; persistence is disabled. |
 | `nats` | NATS 2.14 command, heartbeat, and clock transport on ports `4222` and `8222`. |
 | `kafka` | Apache Kafka 3.8 broker on port `9092` with internal listener `19092`. |
+
+#### `deploy/nats/` and `docker-compose.nats-tls.yml`
+
+NATS with TLS, NKeys, and per-worker permissions. Use it whenever NATS traffic leaves one trusted host: PREPARE carries request headers, including credentials. To try it locally:
+
+```bash
+deploy/nats/gen-dev-keys.sh   # throwaway keys in .cache/nats
+docker compose --env-file .cache/nats/nats.env \
+  -f deploy/compose/docker-compose.yml \
+  -f deploy/compose/docker-compose.nats-tls.yml up -d --wait
+
+go run ./cmd/worker -id w1 -max-rate 5000 \
+  -nats-ca .cache/nats/ca.crt -nats-nkey .cache/nats/w1.nk
+```
+
+The control plane takes the same two flags with `controller.nk`. Add one entry per worker to `deploy/nats/nats.conf`.
 
 #### `deploy/ci/host-stats.sh`
 
