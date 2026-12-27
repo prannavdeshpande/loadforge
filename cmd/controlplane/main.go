@@ -17,10 +17,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/loadforge/loadforge/internal/controlplane"
+	"github.com/loadforge/loadforge/internal/natsconn"
 	"github.com/loadforge/loadforge/internal/safety"
 	"github.com/loadforge/loadforge/internal/store"
 )
@@ -37,7 +37,7 @@ func run() error {
 	listen := flag.String("listen", envOr("LF_LISTEN", ":8090"), "HTTP API listen address")
 	dsn := flag.String("pg", envOr("LF_PG_DSN", "postgres://loadforge:loadforge@localhost:5432/loadforge?sslmode=disable"), "Postgres DSN")
 	redisAddr := flag.String("redis", envOr("LF_REDIS", "localhost:6379"), "Redis address (leases and live progress)")
-	natsURL := flag.String("nats", envOr("LF_NATS_URL", nats.DefaultURL), "NATS server URL")
+	natsCfg := natsconn.RegisterFlags(flag.CommandLine)
 	maxRate := flag.Float64("max-rate-per-worker", 0, "highest per-worker rate in req/s a run may ask for (required)")
 	maxTotal := flag.Float64("max-total-rate", 0, "highest total rate in req/s across a run's workers (required)")
 	maxDuration := flag.Duration("max-duration", 0, "longest run duration allowed (required)")
@@ -69,13 +69,7 @@ func run() error {
 
 	// While NATS is down no heartbeat reaches the workers, so their
 	// dead-man's switches stop the runs; this controller then aborts them.
-	nc, err := nats.Connect(*natsURL,
-		nats.Name("loadforge-controlplane-"+*id),
-		nats.MaxReconnects(-1),
-		nats.ReconnectWait(time.Second),
-		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) { log.Printf("controlplane: NATS disconnected: %v", err) }),
-		nats.ReconnectHandler(func(*nats.Conn) { log.Printf("controlplane: NATS reconnected") }),
-	)
+	nc, err := natsconn.Connect(*natsCfg, "loadforge-controlplane-"+*id)
 	if err != nil {
 		return err
 	}
@@ -92,6 +86,9 @@ func run() error {
 		return err
 	}
 	if err := c.Start(); err != nil {
+		return err
+	}
+	if err := natsconn.CheckPermissions(nc); err != nil {
 		return err
 	}
 

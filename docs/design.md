@@ -1,6 +1,6 @@
 # LoadForge design
 
-Status: Phase 4 (control plane), every verdict signal measured (worker CPU, clock offset, dispatch window), mid-run RATE changes with snapshot version 5, worker CPU and dispatch-lag bounds from calibration profiles, configurable request headers and body with secrets redacted from storage · Last updated: 2026-12-14
+Status: Phase 4 (control plane), every verdict signal measured (worker CPU, clock offset, dispatch window), mid-run RATE changes with snapshot version 5, worker CPU and dispatch-lag bounds from calibration profiles, configurable request headers and body with secrets redacted from storage, optional TLS and NKey permissions on NATS · Last updated: 2026-12-27
 
 ## 1. Goals and non-goals
 
@@ -260,7 +260,8 @@ Every command carries `{run_id, cmd_seq, fence_token, deadline}`. Every ack carr
 - **Secrets.** A header is sensitive when its lower-cased name contains `auth`, `token`, `secret`, `passw`, `key`, `session`, `cookie` or `signature` (`transport.IsSensitiveHeader`). The list is deliberately broad: redacting a header that was not secret only costs audit detail.
   - Workers get the full values in PREPARE. Everything stored or shown gets `Prepare.Redact()`: those values replaced by `[REDACTED]`, the body kept as it is, and `redacted: true`. That is `runs.config`, and so `GET /runs/{id}`. Commands, acks, events and logs never carry a header value.
   - A redacted config never validates as a PREPARE, and the driver refuses to send one, so a config read back from Postgres (orphan recovery, §8.6) can never reach a worker. Only the controller that created a run holds its full config, in memory, and only it sends PREPARE.
-  - Not covered: PREPARE crosses NATS in plaintext, so anyone who can subscribe to `lf.run.*.cmd` can read the secrets (§7). The body and `target_url` are stored as given, so a secret in either is stored too; put credentials in headers.
+  - PREPARE itself carries the full values, so they are protected in transit only when NATS runs with TLS and permissions (§6.4). Without them, anyone who can reach NATS can read the secrets.
+  - Not covered: the body and `target_url` are stored as given, so a secret in either is stored too; put credentials in headers.
 - **Request digest.** The PREPARE `ready` ack carries `request_digest`, the SHA-256 of a length-prefixed encoding of the method, URL, headers (canonical names, sorted, sensitive values redacted) and body (`Prepare.RequestDigest`). The controller compares it with its own. A `ready` ack whose digest is missing or different is a protocol violation and aborts the run before START, so a worker that did not load exactly the run's request cannot join it. This matters because workers decode commands leniently: one that predates headers and bodies would ignore them and send a bare request, and the run could still look VALID. The digest is required on every run, a plain GET's included. The digest covers no secret value, so it can be stored in the ack's event.
 - **Membership:** PREPARE lists every worker in the run (`workers`). A worker that isn't listed never replies to any of that run's commands, so the controller sees missing acks rather than replies from outsiders.
 - **Run and worker IDs** are 1–64 characters of `[A-Za-z0-9_-]`, because they appear in NATS subjects and in the Kafka key.
@@ -327,11 +328,28 @@ controller                                   workers (all N)
 - The controller publishes heartbeats only while the heartbeat gate is open (§3.2). If more than `DeadManTimeout − 1s` passes without one being published while the run is live, it assumes the workers may have tripped and aborts the run.
 - Heartbeats carry the fence token. A heartbeat with a token lower than the highest seen is ignored, so it does not count toward keeping the worker running.
 
+### 6.4 Securing NATS
+PREPARE carries credentials (§6.1) and commands start load, so a deployment outside one trusted host should run NATS with TLS, authentication and permissions. `internal/natsconn` opens the connection for both the controller and the workers:
+
+| Flag | Environment | Meaning |
+|---|---|---|
+| `-nats` | `LF_NATS_URL` | Server URL. `tls://` requires TLS, checked against the system's CAs |
+| `-nats-ca` | `LF_NATS_CA` | PEM file of the CAs that sign the server's certificate. Setting it requires TLS |
+| `-nats-nkey` | `LF_NATS_NKEY` | File with this process's NKey user seed. The seed signs the server's challenge and is never sent |
+
+- **No downgrade.** Once TLS is asked for, a server that does not offer it is refused, on reconnects too. A connection that leaves the host without TLS is allowed, but logs a warning at startup.
+- **Permissions** are in `deploy/nats/nats.conf`, which the tests load as shipped (`internal/natstest`), so a protocol change that needs a new subject fails there. The controller may publish `lf.run.*.cmd`, `lf.run.*.hb` and `lf.worker.*.clock`, and subscribe to `lf.worker.*.hb` and its reply inboxes. A worker may subscribe to `lf.run.*.cmd`, `lf.run.*.hb` and its own `lf.worker.<id>.clock`, publish its own `lf.worker.<id>.hb`, and answer messages it received. So a worker cannot issue a command, pass for another worker in a heartbeat or a clock reply, or read another's acks.
+- **What a worker's key still allows.** Every worker receives every run's PREPARE, headers included, because all subscribe to `lf.run.*.cmd`. The `worker_id` inside an ack is not tied to the key either, so a compromised worker could forge another's ack on a command they both received.
+- **Replies.** `allow_responses` is raised from the default of one per message to 64, because the controller re-sends a command on one reply subject and a worker replays its cached ack each time (§6.2).
+- **A refused subscription fails at startup.** NATS reports it asynchronously, so a worker started with another worker's key would look ready while hearing nothing. Both binaries check after subscribing (`natsconn.CheckPermissions`) and exit. A permission removed later is only logged; the run then fails safe through a missing ack or the dead-man's switch.
+- **Reconnects** continue after repeated authentication errors, so a process recovers once the server accepts its key again. Its public key is fixed at startup: switching to a new seed needs a restart.
+- **Local use:** `deploy/nats/gen-dev-keys.sh` writes a throwaway CA, server certificate and keys to `.cache/nats`, and `deploy/compose/docker-compose.nats-tls.yml` overlays the compose stack with them.
+
 ## 7. Open questions
 - **Recovering a run that only needed its verdict.** A run found orphaned in STOPPING with every `final_seq` recorded is aborted (§8.6), although its data may be complete. Resuming finalization and computing the real verdict is possible but would need every recorded ack re-checked; deferred.
 - ~~Exactly-once versus at-least-once snapshot ingestion~~: resolved, at-least-once with deduplication in Postgres (§4.4).
 - ~~Clock-sync requirement for workers~~: resolved, the controller measures each worker's offset with clock probes after PREPARE and the spread is a verdict signal (§5, §6.1). Running chrony (or another NTP client) on worker hosts is still recommended: it is what keeps the spread small, and the probes only report it.
-- **Secrets on NATS.** PREPARE carries request headers, credentials included, in plaintext (§6.1). Production deployments should run NATS with TLS and with authorization that limits `lf.run.*.cmd` to controllers and workers; nothing configures that yet.
+- ~~Secrets on NATS~~: resolved, NATS can run with TLS, NKeys and per-worker permissions (§6.4). It is opt-in: the local stack stays plaintext. Kafka, Redis and Postgres connections are not covered; Kafka and Redis have no TLS option yet, and neither carries a header value.
 - **Redirects.** The workers' HTTP client follows redirects, as it always has: a 301, 302 or 303 answering a POST is followed as a GET without the body, and Go drops `Authorization` and `Cookie` when following a redirect to a host other than the original or its subdomains. Whether a run should follow redirects at all, or count a 3xx as a result, is undecided.
 - **Clock drift during a run.** Offsets are measured before START and widened by any step up to START. A clock that steps or slews after START no longer affects `t_0`, which is fixed on the monotonic clock then, but it does skew the snapshot interval labels. Those are labels only (§4.2); nothing measures them yet.
 - ~~Whether DEGRADED thresholds should come from each host's calibration profile~~: resolved for worker CPU and dispatch lag, which each PREPARE ack's calibration evidence bounds per worker (§5, §6.1, §9). For lag only the VALID bound moves: a profile measures nothing between the default VALID and DEGRADED bounds.
@@ -342,7 +360,7 @@ controller                                   workers (all N)
 
 ## 8. Control plane (`internal/controlplane`, `cmd/controlplane`)
 
-`cmd/controlplane` only parses flags (`-pg`, `-redis`, `-nats`, `-listen`, and the required safety limits `-max-rate-per-worker`, `-max-total-rate`, `-max-duration`, `-max-workers`), runs migrations and wires the dependencies. Any number of controllers can share one Postgres, Redis and NATS: each run is driven by whichever controller holds its lease.
+`cmd/controlplane` only parses flags (`-pg`, `-redis`, `-nats`, `-nats-ca`, `-nats-nkey` (§6.4), `-listen`, and the required safety limits `-max-rate-per-worker`, `-max-total-rate`, `-max-duration`, `-max-workers`), runs migrations and wires the dependencies. Any number of controllers can share one Postgres, Redis and NATS: each run is driven by whichever controller holds its lease.
 
 ### 8.1 Run driver
 1. **Create** (`POST /runs`): validate the shape (400), the safety limits (422), and that every listed worker sent a heartbeat within 5s naming no run (409). Then draw a fence token, take the lease, and only then insert the PENDING run, so a run never exists without a lease holder. Renewals start at once.

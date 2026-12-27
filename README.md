@@ -9,10 +9,10 @@ LoadForge measures a stalled server honestly instead of hiding the stall. Reques
 </p>
 
 <p align="center">
-  <img alt="Go" src="https://img.shields.io/badge/Go-1.23-58A6FF?logo=go&logoColor=white" />
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.27-58A6FF?logo=go&logoColor=white" />
   <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white" />
   <img alt="Redis" src="https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white" />
-  <img alt="NATS" src="https://img.shields.io/badge/NATS-2.10-27AAE1" />
+  <img alt="NATS" src="https://img.shields.io/badge/NATS-2.14-27AAE1" />
   <img alt="Kafka" src="https://img.shields.io/badge/Kafka-3.8-231F20?logo=apachekafka&logoColor=white" />
 </p>
 
@@ -36,7 +36,7 @@ latency:             completion time - intended send time
 
 ## Quick Start
 
-Requires Go 1.23+, Docker, and Docker Compose.
+Requires Go 1.27.5+, Docker, and Docker Compose.
 
 ```bash
 # Start Postgres, Redis, NATS, and Kafka
@@ -484,6 +484,19 @@ Worker command handling, open-loop engine lifecycle, snapshot emission, heartbea
 | `warmup.go` | HTTP transport warm-up pool used during PREPARE. |
 | `warmup_test.go` | Warm-up behavior and timeout tests. |
 
+### `internal/natsconn/`
+
+| File | Purpose |
+|---|---|
+| `natsconn.go` | Shared NATS connection for the controller and workers: TLS, NKey authentication, reconnects, and the startup permission check. |
+| `natsconn_test.go` | TLS refusal, no-downgrade, and shipped-permission tests. |
+
+### `internal/natstest/`
+
+| File | Purpose |
+|---|---|
+| `natstest.go` | Runs an in-process NATS server from `deploy/nats/nats.conf` for tests. |
+
 ### `internal/kafkatest/`
 
 | File | Purpose |
@@ -500,8 +513,24 @@ Starts the local infrastructure:
 |---|---|
 | `postgres` | PostgreSQL 16.4 system of record on port `5432`. |
 | `redis` | Ephemeral Redis 7.4 leases/progress on port `6379`; persistence is disabled. |
-| `nats` | NATS 2.10 command, heartbeat, and clock transport on ports `4222` and `8222`. |
+| `nats` | NATS 2.14 command, heartbeat, and clock transport on ports `4222` and `8222`. |
 | `kafka` | Apache Kafka 3.8 broker on port `9092` with internal listener `19092`. |
+
+#### `deploy/nats/` and `docker-compose.nats-tls.yml`
+
+NATS with TLS, NKeys, and per-worker permissions. Use it whenever NATS traffic leaves one trusted host: PREPARE carries request headers, including credentials. To try it locally:
+
+```bash
+deploy/nats/gen-dev-keys.sh   # throwaway keys in .cache/nats
+docker compose --env-file .cache/nats/nats.env \
+  -f deploy/compose/docker-compose.yml \
+  -f deploy/compose/docker-compose.nats-tls.yml up -d --wait
+
+go run ./cmd/worker -id w1 -max-rate 5000 \
+  -nats-ca .cache/nats/ca.crt -nats-nkey .cache/nats/w1.nk
+```
+
+The control plane takes the same two flags with `controller.nk`. Add one entry per worker to `deploy/nats/nats.conf`.
 
 #### `deploy/ci/host-stats.sh`
 
@@ -608,7 +637,7 @@ Format, vet, and lint:
 gofmt -l .
 go vet ./...
 go vet -tags=integration ./...
-GOTOOLCHAIN=go1.23.0 go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.61.0 run ./...
+GOTOOLCHAIN=go1.27.5 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...
 ```
 
 Timing tests should run on an otherwise idle machine. A host scheduler stall, memory pressure, or swapping can invalidate a timing assertion. The repository includes host-stall monitoring and serializes timing-sensitive test stages in CI.

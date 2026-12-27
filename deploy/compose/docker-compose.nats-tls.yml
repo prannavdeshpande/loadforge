@@ -1,0 +1,21 @@
+# Overlay: NATS with TLS, NKeys and per-worker permissions. Create the keys
+# first with deploy/nats/gen-dev-keys.sh, then:
+#
+#   docker compose --env-file .cache/nats/nats.env \
+#     -f deploy/compose/docker-compose.yml \
+#     -f deploy/compose/docker-compose.nats-tls.yml up -d --wait
+#
+# The integration tests expect the plain stack, not this one.
+services:
+  nats:
+    command: ["-c", "/etc/nats/loadforge.conf"]
+    environment:
+      LF_NATS_TLS_CERT: /etc/nats/tls/server.crt
+      LF_NATS_TLS_KEY: /etc/nats/tls/server.key
+      LF_NATS_CONTROLLER_NKEY: ${LF_NATS_CONTROLLER_NKEY:?run deploy/nats/gen-dev-keys.sh and pass --env-file}
+      LF_NATS_W1_NKEY: ${LF_NATS_W1_NKEY:?run deploy/nats/gen-dev-keys.sh and pass --env-file}
+      LF_NATS_W2_NKEY: ${LF_NATS_W2_NKEY:?run deploy/nats/gen-dev-keys.sh and pass --env-file}
+    volumes:
+      - ../nats/nats.conf:/etc/nats/loadforge.conf:ro
+      - ../../.cache/nats/server.crt:/etc/nats/tls/server.crt:ro
+      - ../../.cache/nats/server.key:/etc/nats/tls/server.key:ro

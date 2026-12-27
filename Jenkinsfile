@@ -21,7 +21,7 @@
 // the specifier cannot resolve, the parameter is never registered and
 // Jenkins keeps building an old revision.
 pipeline {
-  agent { label 'linux && docker' }   // needs Go 1.23 and Docker with the compose plugin
+  agent { label 'linux && docker' }   // needs Go 1.21+ (GOTOOLCHAIN below fetches go1.27.5) and Docker with the compose plugin
 
   parameters {
     string(name: 'BRANCH', defaultValue: 'main', trim: true,
@@ -47,9 +47,9 @@ pipeline {
     // VERSION and IS_MAIN are set in the Checkout stage, from the commit
     // actually checked out: GIT_COMMIT here would predate that checkout.
     // Pinned tools, installed into ./bin by the Tools stage.
-    GOLANGCI_LINT_VERSION = 'v1.61.0'
+    GOLANGCI_LINT_VERSION = 'v2.16.0'
     GOTESTSUM_VERSION     = 'v1.12.0'
-    GOTOOLCHAIN           = 'go1.23.0'
+    GOTOOLCHAIN           = 'go1.27.5'
   }
 
   // There is no Makefile: these are the commands from CLAUDE.md.
@@ -126,7 +126,7 @@ pipeline {
     stage('Tools') {
       steps {
         sh '''
-          GOBIN="$WORKSPACE/bin" go install "github.com/golangci/golangci-lint/cmd/golangci-lint@$GOLANGCI_LINT_VERSION"
+          GOBIN="$WORKSPACE/bin" go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$GOLANGCI_LINT_VERSION"
           GOBIN="$WORKSPACE/bin" go install "gotest.tools/gotestsum@$GOTESTSUM_VERSION"
         '''
       }
